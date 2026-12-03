@@ -123,30 +123,47 @@ impl Engine<'_> {
 
     // --- Marker lists (bullets and ordered lists) ---------------------------
 
-    /// The height a bullet or ordered list would occupy at the given width.
-    /// Both list forms share their geometry, so one measurement serves both.
-    pub(super) fn list_height(&self, items: &[Vec<Inline>], width: f32) -> f32 {
+    /// The indent from the content edge to the text of an ordered list's
+    /// items: the theme's bullet indent, widened when the list's widest label
+    /// ("10.", "100.", "aa.", …) plus the theme's marker gap would not fit in
+    /// it. Every item shares the indent, so the item texts stay aligned.
+    pub(super) fn ordered_list_indent(&self, marker: ListMarker, count: usize) -> f32 {
+        let size = self.theme.font_size.body;
+        let widest = (1..=count)
+            .map(|index| self.fonts.measure(Style::Regular, &marker.label(index), size))
+            .fold(0.0, f32::max);
+        self.theme
+            .list
+            .bullet_indent
+            .max(widest + self.theme.list.marker_gap)
+    }
+
+    /// The height a bullet or ordered list would occupy at the given width,
+    /// with its item text `indent` from the content edge.
+    pub(super) fn list_height(&self, items: &[Vec<Inline>], indent: f32, width: f32) -> f32 {
         let mut height = 0.0;
         for (index, item) in items.iter().enumerate() {
             if index > 0 {
                 height += self.theme.list.bullet_gap;
             }
-            height += self.marker_item_height(item, width);
+            height += self.marker_item_height(item, indent, width);
         }
         height
     }
 
-    /// The height one bullet or ordered-list item's wrapped text occupies.
-    pub(super) fn marker_item_height(&self, item: &[Inline], width: f32) -> f32 {
+    /// The height one bullet or ordered-list item's wrapped text occupies,
+    /// with the text `indent` from the content edge.
+    pub(super) fn marker_item_height(&self, item: &[Inline], indent: f32, width: f32) -> f32 {
         let size = self.theme.font_size.body;
         let line_h = size * self.theme.spacing.line_height;
         let words = self.tokenize(item, false, false, size);
-        let lines = self.wrap(words, width - self.theme.list.bullet_indent, size);
+        let lines = self.wrap(words, width - indent, size);
         (lines.len() as f32 * line_h).max(line_h)
     }
 
     pub(super) fn layout_bullet_list(&mut self, items: &[Vec<Inline>]) {
-        self.layout_marker_list(items, ListNumbering::Disc, |_| "•".to_string());
+        let indent = self.theme.list.bullet_indent;
+        self.layout_marker_list(items, ListNumbering::Disc, indent, |_| "•".to_string());
     }
 
     pub(super) fn layout_ordered_list(&mut self, marker: ListMarker, items: &[Vec<Inline>]) {
@@ -154,24 +171,27 @@ impl Engine<'_> {
             ListMarker::Decimal => ListNumbering::Decimal,
             ListMarker::LowerAlpha => ListNumbering::LowerAlpha,
         };
-        self.layout_marker_list(items, numbering, |index| marker.label(index + 1));
+        let indent = self.ordered_list_indent(marker, items.len());
+        self.layout_marker_list(items, numbering, indent, |index| marker.label(index + 1));
     }
 
     /// Lay out a list whose items are indented text preceded by a marker
     /// ("•", "1.", "a.", …) drawn on the first line. `marker` maps the 0-based
     /// item index to its marker text; `numbering` records the list style in the
-    /// structure tree. Each item becomes a list item whose label holds the
+    /// structure tree; `indent` is the distance from the content edge to the
+    /// item text. Each item becomes a list item whose label holds the
     /// marker and whose body holds the wrapped text.
     fn layout_marker_list(
         &mut self,
         items: &[Vec<Inline>],
         numbering: ListNumbering,
+        indent: f32,
         marker: impl Fn(usize) -> String,
     ) {
         let size = self.theme.font_size.body;
         let line_h = size * self.theme.spacing.line_height;
         let content_left = self.left;
-        let text_x = content_left + self.theme.list.bullet_indent;
+        let text_x = content_left + indent;
         let text_width = self.right - text_x;
         let text_color = self.theme.palette.text;
         let gap = self.theme.list.bullet_gap;

@@ -582,9 +582,15 @@ impl<'a> Engine<'a> {
             Block::TaskList(items) => items
                 .first()
                 .map_or(0.0, |item| self.task_item_height(item, width)),
-            Block::BulletList(items) | Block::OrderedList { items, .. } => items
-                .first()
-                .map_or(0.0, |item| self.marker_item_height(item, width)),
+            Block::BulletList(items) => items.first().map_or(0.0, |item| {
+                self.marker_item_height(item, self.theme.list.bullet_indent, width)
+            }),
+            Block::OrderedList { marker, items } => {
+                let indent = self.ordered_list_indent(*marker, items.len());
+                items
+                    .first()
+                    .map_or(0.0, |item| self.marker_item_height(item, indent, width))
+            }
             Block::Box { .. } => self.measure_block(block, width),
             Block::PageBreak => 0.0,
             Block::Spacer(height) => *height,
@@ -607,8 +613,13 @@ impl<'a> Engine<'a> {
             }
             Block::Table(table) => self.table_height(table, width),
             Block::TaskList(items) => self.task_list_height(items, width),
-            Block::BulletList(items) => self.list_height(items, width),
-            Block::OrderedList { items, .. } => self.list_height(items, width),
+            Block::BulletList(items) => {
+                self.list_height(items, self.theme.list.bullet_indent, width)
+            }
+            Block::OrderedList { marker, items } => {
+                let indent = self.ordered_list_indent(*marker, items.len());
+                self.list_height(items, indent, width)
+            }
             Block::Box { style, content } => {
                 let inner = self.measure_box_blocks(content, box_inner_width(style, width));
                 inner + 2.0 * style.padding_y + 2.0 * style.margin_y

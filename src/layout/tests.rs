@@ -2057,6 +2057,34 @@ fn ordered_list_numbers_its_items() {
     assert_eq!(markers, ["a.", "b.", "c."]);
 }
 
+#[test]
+fn ordered_list_indent_widens_to_fit_double_digit_labels() {
+    let fonts = test_fonts();
+    let theme = Theme::default();
+    let mut doc = Textris::new();
+    doc.ordered_list((0..12).map(|_| "item"));
+    let pages = layout(&doc.build(), &fonts);
+    let runs = texts(&pages[0]);
+
+    let label = runs.iter().find(|t| t.text == "10.").expect("label 10.");
+    let label_end = label.x + fonts.measure(Style::Regular, "10.", label.size);
+    let bodies: Vec<f32> = runs
+        .iter()
+        .filter(|t| t.text == "item")
+        .map(|t| t.x)
+        .collect();
+    assert_eq!(bodies.len(), 12);
+    assert!(
+        bodies.iter().all(|&x| x == bodies[0]),
+        "every item's text should share one indent: {bodies:?}"
+    );
+    assert!(
+        bodies[0] >= label_end + theme.list.marker_gap - 0.01,
+        "item text at {} should clear the label end {label_end} by the marker gap",
+        bodies[0]
+    );
+}
+
 // --- Tagged-PDF logical structure ---------------------------------------
 
 /// A short tag name for a structure node, for readable assertions.

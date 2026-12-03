@@ -296,8 +296,14 @@ pub struct ListTheme {
     pub task_gap: f32,
     /// Vertical gap between bullet-list items.
     pub bullet_gap: f32,
-    /// Indent from the content edge to a bullet item's text.
+    /// Indent from the content edge to a bullet item's text. Ordered lists
+    /// use it too, unless their widest label needs more room (see
+    /// [`marker_gap`](Self::marker_gap)).
     pub bullet_indent: f32,
+    /// Minimum space between an ordered-list label ("10.") and its item text.
+    /// When the widest label plus this gap exceeds
+    /// [`bullet_indent`](Self::bullet_indent), the list's indent grows to fit.
+    pub marker_gap: f32,
 }
 
 impl Default for ListTheme {
@@ -306,6 +312,7 @@ impl Default for ListTheme {
             task_gap: em(0.6),
             bullet_gap: em(0.3),
             bullet_indent: em(1.2),
+            marker_gap: em(0.5),
         }
     }
 }

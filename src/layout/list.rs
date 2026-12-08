@@ -130,7 +130,10 @@ impl Engine<'_> {
     pub(super) fn ordered_list_indent(&self, marker: ListMarker, count: usize) -> f32 {
         let size = self.theme.font_size.body;
         let widest = (1..=count)
-            .map(|index| self.fonts.measure(Style::Regular, &marker.label(index), size))
+            .map(|index| {
+                self.fonts
+                    .measure(Style::Regular, &marker.label(index), size)
+            })
             .fold(0.0, f32::max);
         self.theme
             .list
@@ -163,7 +166,9 @@ impl Engine<'_> {
 
     pub(super) fn layout_bullet_list(&mut self, items: &[Vec<Inline>]) {
         let indent = self.theme.list.bullet_indent;
-        self.layout_marker_list(items, ListNumbering::Disc, indent, |_| "•".to_string());
+        self.layout_marker_list(items, ListNumbering::Disc, indent, false, |_| {
+            "•".to_string()
+        });
     }
 
     pub(super) fn layout_ordered_list(&mut self, marker: ListMarker, items: &[Vec<Inline>]) {
@@ -172,20 +177,26 @@ impl Engine<'_> {
             ListMarker::LowerAlpha => ListNumbering::LowerAlpha,
         };
         let indent = self.ordered_list_indent(marker, items.len());
-        self.layout_marker_list(items, numbering, indent, |index| marker.label(index + 1));
+        self.layout_marker_list(items, numbering, indent, true, |index| {
+            marker.label(index + 1)
+        });
     }
 
     /// Lay out a list whose items are indented text preceded by a marker
     /// ("•", "1.", "a.", …) drawn on the first line. `marker` maps the 0-based
     /// item index to its marker text; `numbering` records the list style in the
     /// structure tree; `indent` is the distance from the content edge to the
-    /// item text. Each item becomes a list item whose label holds the
+    /// item text. A bullet sits at the content edge; with `right_align` each
+    /// marker instead ends [`marker_gap`](crate::theme::ListTheme::marker_gap)
+    /// before the text, so " 9." and "10." keep the same space to their item.
+    /// Each item becomes a list item whose label holds the
     /// marker and whose body holds the wrapped text.
     fn layout_marker_list(
         &mut self,
         items: &[Vec<Inline>],
         numbering: ListNumbering,
         indent: f32,
+        right_align: bool,
         marker: impl Fn(usize) -> String,
     ) {
         let size = self.theme.font_size.body;
@@ -210,14 +221,20 @@ impl Engine<'_> {
 
             self.structure.open(StructTag::ListItem);
 
-            // Marker left-aligned in the indent, on the first line: the label.
+            // The marker in the indent, on the first line: the label.
             let label = marker(index);
+            let label_x = if right_align {
+                let label_w = self.fonts.measure(Style::Regular, &label, size);
+                text_x - self.theme.list.marker_gap - label_w
+            } else {
+                content_left
+            };
             let label_id = self.structure.leaf(StructTag::Label);
             let baseline = top + self.fonts.ascent(Style::Regular, size);
             self.draw_text(
                 Style::Regular,
                 &label,
-                content_left,
+                label_x,
                 baseline,
                 size,
                 text_color,

@@ -2085,6 +2085,26 @@ fn ordered_list_indent_widens_to_fit_double_digit_labels() {
     );
 }
 
+#[test]
+fn ordered_list_labels_are_right_aligned_against_the_item_text() {
+    let fonts = test_fonts();
+    let theme = Theme::default();
+    let mut doc = Textris::new();
+    doc.ordered_list((0..12).map(|_| "item"));
+    let pages = layout(&doc.build(), &fonts);
+    let runs = texts(&pages[0]);
+    let text_x = runs.iter().find(|t| t.text == "item").expect("item").x;
+
+    for label in ["1.", "9.", "10.", "12."] {
+        let run = runs.iter().find(|t| t.text == label).expect(label);
+        let end = run.x + fonts.measure(Style::Regular, label, run.size);
+        assert!(
+            (text_x - end - theme.list.marker_gap).abs() < 0.01,
+            "label {label} should end the marker gap before the text: ends at {end}, text at {text_x}"
+        );
+    }
+}
+
 // --- Tagged-PDF logical structure ---------------------------------------
 
 /// A short tag name for a structure node, for readable assertions.

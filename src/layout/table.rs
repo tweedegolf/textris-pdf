@@ -13,12 +13,19 @@ use crate::{
         text::{Word, WordKind},
     },
     model::{Cell, Table},
-    theme::{Align, ColumnWidth, ColumnWidths, TableStyle, VerticalAlign},
+    theme::{
+        Align, Borders, CellStyle, ColumnWidth, ColumnWidths, RowFormat, TableFormat, TableStyle,
+        VerticalAlign,
+    },
 };
 
 /// Styling for one table row, resolved from the table's [`TableStyle`] and the
 /// theme.
 pub(super) struct RowStyle<'a> {
+    format: Option<&'a RowFormat>,
+    inset_x: f32,
+    inset_y: f32,
+    bold: bool,
     italic: bool,
     fill: Option<rgb::Color>,
     flush_first_column: bool,
@@ -29,10 +36,28 @@ pub(super) struct RowStyle<'a> {
 }
 
 impl RowStyle<'_> {
+    fn cell(&self, c: usize) -> CellStyle {
+        self.format
+            .and_then(|f| f.cells.get(c))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn size(&self, c: usize) -> f32 {
+        self.cell(c).font_size.unwrap_or(self.size)
+    }
+
+    fn inset(&self, c: usize) -> f32 {
+        self.cell(c).inset_x.unwrap_or(self.inset_x)
+    }
+
     /// The alignment of a column's content; columns past the end of the style's
     /// list are left-aligned.
     fn align(&self, column: usize) -> Align {
-        self.align.get(column).copied().unwrap_or_default()
+        self.cell(column)
+            .align
+            .or_else(|| self.align.get(column).copied())
+            .unwrap_or_default()
     }
 }
 
@@ -215,34 +240,62 @@ pub(crate) fn distribute_columns(
     }
 }
 
-impl Engine<'_> {
+impl<'theme> Engine<'theme> {
     /// The font size for a table's cells: its style override, or the theme body size.
     fn table_font_size(&self, style: &TableStyle) -> f32 {
         style.font_size.unwrap_or(self.theme.font_size.body)
     }
 
-    /// The row style for the table's header row.
-    fn header_row_style<'a>(&self, style: &'a TableStyle) -> RowStyle<'a> {
+    fn table_format<'a>(&self, style: &'a TableStyle) -> Option<&'a TableFormat>
+    where
+        'theme: 'a,
+    {
+        style
+            .format
+            .as_deref()
+            .or(self.theme.table.format.as_deref())
+    }
+
+    fn row_style<'a>(
+        &self,
+        style: &'a TableStyle,
+        header: bool,
+        fill: Option<rgb::Color>,
+    ) -> RowStyle<'a>
+    where
+        'theme: 'a,
+    {
+        let table_format = self.table_format(style);
+        let format = table_format.map(|f| if header { &f.header } else { &f.body });
         RowStyle {
-            italic: style.header_italic,
-            fill: None,
+            format,
+            fill,
+            inset_x: table_format
+                .and_then(|f| f.inset_x)
+                .unwrap_or(self.theme.table.inset_x),
+            inset_y: format
+                .and_then(|f| f.inset_y)
+                .unwrap_or(self.theme.table.inset_y),
+            bold: format.is_some_and(|f| f.bold),
+            italic: format
+                .and_then(|f| f.italic)
+                .unwrap_or(header && style.header_italic),
             flush_first_column: style.flush_first_column,
             align: &style.align,
-            valign: style.valign,
-            size: self.table_font_size(style),
-            row_min_height: style
-                .row_min_height
+            valign: format.and_then(|f| f.valign).unwrap_or(style.valign),
+            size: format
+                .and_then(|f| f.font_size)
+                .unwrap_or(self.table_font_size(style)),
+            row_min_height: format
+                .and_then(|f| f.min_height)
+                .or(style.row_min_height)
                 .unwrap_or(self.theme.table.row_min_height),
         }
     }
 
-    /// The row style for a body row, optionally filled (zebra striping).
-    fn body_row_style<'a>(&self, style: &'a TableStyle, fill: Option<rgb::Color>) -> RowStyle<'a> {
-        RowStyle {
-            italic: false,
-            fill,
-            ..self.header_row_style(style)
-        }
+    fn fragment_height(&self, style: &RowStyle, columns: usize) -> f32 {
+        (0..columns).map(|c| style.size(c)).fold(0.0, f32::max) * self.theme.spacing.line_height
+            + 2.0 * style.inset_y
     }
 
     /// The height the start of a table needs before its row-level page
@@ -262,17 +315,16 @@ impl Engine<'_> {
                 &table.headers,
                 &widths,
                 columns,
-                &self.header_row_style(style),
+                &self.row_style(style, true, None),
             )
         });
         let first_row = table.rows.first().map_or(0.0, |row| {
-            self.row_height(row, &widths, columns, &self.body_row_style(style, None))
+            self.row_height(row, &widths, columns, &self.row_style(style, false, None))
         });
         let page_capacity = self.theme.page.content_bottom()
             - self.theme.page.content_top()
             - header_height.unwrap_or(0.0);
-        let min_fragment = self.table_font_size(style) * self.theme.spacing.line_height
-            + 2.0 * self.theme.table.inset_y;
+        let min_fragment = self.fragment_height(&self.row_style(style, false, None), columns);
         let first_keep = if first_row > page_capacity + FIT_EPSILON {
             min_fragment
         } else {
@@ -291,10 +343,10 @@ impl Engine<'_> {
         let style = &table.style;
         let mut height = 0.0;
         if table.has_header() {
-            let header_style = self.header_row_style(style);
+            let header_style = self.row_style(style, true, None);
             height += self.row_height(&table.headers, &widths, columns, &header_style);
         }
-        let body_style = self.body_row_style(style, None);
+        let body_style = self.row_style(style, false, None);
         for row in &table.rows {
             height += self.row_height(row, &widths, columns, &body_style);
         }
@@ -310,7 +362,7 @@ impl Engine<'_> {
         let xs = self.column_offsets(&widths);
         let style = &table.style;
 
-        let header_style = self.header_row_style(style);
+        let header_style = self.row_style(style, true, None);
 
         // Reused every time the header row repeats after a page break. A
         // header taller than the page can neither fit anywhere nor repeat:
@@ -335,9 +387,10 @@ impl Engine<'_> {
         // broken to the next one.
         let page_capacity = page_height - header_height.filter(|_| !header_splits).unwrap_or(0.0);
         // The smallest useful fragment of a split row: one line plus insets.
-        let min_fragment = self.table_font_size(style) * self.theme.spacing.line_height
-            + 2.0 * self.theme.table.inset_y;
+        let min_fragment = self.fragment_height(&self.row_style(style, false, None), columns);
 
+        let first_page = self.pages.len() - 1;
+        let first_element = self.pages[first_page].elements.len();
         self.structure.open(StructTag::Table);
 
         // The header row is tagged once, on its first appearance, as header
@@ -372,13 +425,14 @@ impl Engine<'_> {
             }
         }
 
+        let stripe = usize::from(self.table_format(style).is_some_and(|f| f.stripe_even));
         for (index, row) in table.rows.iter().enumerate() {
-            let fill = if style.striped && index % 2 == 0 {
+            let fill = if style.striped && index % 2 == stripe {
                 Some(self.theme.palette.highlight)
             } else {
                 None
             };
-            let row_style = self.body_row_style(style, fill);
+            let row_style = self.row_style(style, false, fill);
 
             // A row that fits a page breaks to the next page as a whole; a
             // taller one splits across pages, so it only needs room for its
@@ -408,6 +462,16 @@ impl Engine<'_> {
         }
 
         self.structure.close();
+
+        // A fill in the following row must not cover half of a shared border.
+        // Keep the relative order of all text and symbols, including tagged
+        // checkmarks, and limit the rearrangement to this table.
+        if self.table_format(style).is_some() {
+            for (i, page) in self.pages[first_page..].iter_mut().enumerate() {
+                let start = if i == 0 { first_element } else { 0 };
+                page.elements[start..].sort_by_key(|e| !matches!(e, Element::Rect { .. }));
+            }
+        }
     }
 
     /// Redraw the header row (as an artifact) at the top of a continuation page.
@@ -454,38 +518,57 @@ impl Engine<'_> {
 
     /// Compute the width of every column within the given total content width.
     pub(super) fn column_widths(&self, table: &Table, columns: usize, total: f32) -> Vec<f32> {
+        let format = self.table_format(&table.style);
+        let pad = if format.is_some() {
+            0.0
+        } else {
+            2.0 * self.theme.table.inset_x
+        };
         let metrics: Vec<(f32, f32)> = match table.style.columns {
             // Label columns are split by count alone; their content need not
             // be shaped.
             ColumnWidths::Labels => Vec::new(),
+            ColumnWidths::Custom(ref specs) if format.is_some_and(|f| f.fixed_layout) => (0
+                ..columns)
+                .map(|c| match specs.get(c) {
+                    Some(ColumnWidth::Absolute(_) | ColumnWidth::Fraction(_)) => (0., 0.),
+                    _ => self.column_metrics(table, c),
+                })
+                .collect(),
             _ => (0..columns)
                 .map(|c| self.column_metrics(table, c))
                 .collect(),
         };
-        distribute_columns(
-            &table.style.columns,
-            columns,
-            &metrics,
-            2.0 * self.theme.table.inset_x,
-            total,
-        )
+        distribute_columns(&table.style.columns, columns, &metrics, pad, total)
     }
 
-    /// The `(min, natural)` content widths of a column across header and body:
+    /// The `(min, natural)` widths of a column across header and body.
+    /// Include insets for formatted tables, since they can vary by cell.
+    /// The two content widths are
     /// the widest unbreakable run of words, and the
     /// widest cell with each of its (hard-break-separated) lines unwrapped.
     pub(super) fn column_metrics(&self, table: &Table, column: usize) -> (f32, f32) {
-        let size = self.table_font_size(&table.style);
         let mut min = 0.0_f32;
         let mut natural = 0.0_f32;
-        let mut consider = |cell: &Cell, italic: bool| {
-            let words = self.tokenize(cell.inlines(), false, italic, size);
+        let mut consider = |cell: &Cell, style: &RowStyle| {
+            let size = style.size(column);
+            let pad = if style.format.is_some() {
+                self.cell_inset_left(column, style) + style.inset(column)
+            } else {
+                0.0
+            };
+            min = min.max(pad);
+            if let Cell::Checkbox(checked) = cell {
+                min = min.max(self.theme.checkbox.table_side(*checked) + pad);
+                natural = natural.max(min);
+            }
+            let words = self.tokenize(cell.inlines(), style.bold, style.italic, size);
             let mut line_width = 0.0;
             let mut glued_width = 0.0;
             let mut first = true;
             for word in &words {
                 if word.kind == WordKind::HardBreak {
-                    natural = natural.max(line_width);
+                    natural = natural.max(line_width + pad);
                     line_width = 0.0;
                     first = true;
                     continue;
@@ -502,20 +585,21 @@ impl Engine<'_> {
                 }
                 line_width += space + word.width;
                 glued_width += word.width;
-                min = min.max(glued_width);
+                min = min.max(glued_width + pad);
                 first = false;
             }
-            natural = natural.max(line_width);
+            natural = natural.max(line_width + pad);
         };
         // Only a rendered header row participates in column sizing.
         if table.has_header()
             && let Some(cell) = table.headers.get(column)
         {
-            consider(cell, table.style.header_italic);
+            consider(cell, &self.row_style(&table.style, true, None));
         }
+        let body = self.row_style(&table.style, false, None);
         for row in &table.rows {
             if let Some(cell) = row.get(column) {
-                consider(cell, false);
+                consider(cell, &body);
             }
         }
         (min, natural)
@@ -528,6 +612,9 @@ impl Engine<'_> {
         let mut content = style.row_min_height;
         for c in 0..columns {
             match cells.get(c) {
+                Some(Cell::Checkbox(checked)) => {
+                    content = content.max(self.theme.checkbox.table_side(*checked))
+                }
                 Some(Cell::Spacer(height)) => content = content.max(*height),
                 Some(Cell::FillIn) => content = content.max(self.theme.table.fill_in_min_height),
                 _ => {}
@@ -539,12 +626,14 @@ impl Engine<'_> {
     /// Height of a row: the tallest wrapped cell, clamped to the row's minimum
     /// content height, plus vertical insets.
     fn row_height(&self, cells: &[Cell], widths: &[f32], columns: usize, style: &RowStyle) -> f32 {
-        let body = style.size;
-        let line_h = body * self.theme.spacing.line_height;
         let mut content = self.row_min_content(cells, columns, style);
         #[allow(clippy::needless_range_loop)] // reads parallel per-column arrays
         for c in 0..columns {
+            let body = style.size(c);
             let cell = cells.get(c);
+            if matches!(cell, Some(Cell::Checkbox(_))) {
+                continue;
+            }
             // Spacer and fill-in cells contribute via `row_min_content`; every
             // other cell wraps to at least one (possibly empty) line.
             if matches!(cell, Some(Cell::Spacer(_) | Cell::FillIn)) {
@@ -553,14 +642,14 @@ impl Engine<'_> {
             let avail = self.cell_available_width(widths[c], c, style);
             let words = self.tokenize(
                 cell.map(Cell::inlines).unwrap_or(&[]),
-                false,
+                style.bold,
                 style.italic,
                 body,
             );
             let lines = self.wrap(words, avail, body);
-            content = content.max(lines.len() as f32 * line_h);
+            content = content.max(self.text_height(lines.len(), body));
         }
-        content + 2.0 * self.theme.table.inset_y
+        content + 2.0 * style.inset_y
     }
 
     /// Draw one table row at the current pen position and advance past it.
@@ -581,14 +670,18 @@ impl Engine<'_> {
         let top = self.y;
         self.push_row_fill(xs, widths, columns, top, height, style);
 
-        let body = style.size;
-        let line_h = body * self.theme.spacing.line_height;
         let text_color = self.theme.palette.text;
         for c in 0..columns {
             // Text drawn below lands in this column's structure cell; the fill
             // and fill-in line drawn as strokes/rects stay artifacts regardless.
             self.current_tag = tags[c];
+            let body = style.size(c);
+            let line_h = body * self.theme.spacing.line_height;
             let cell = match cells.get(c) {
+                Some(Cell::Checkbox(checked)) => {
+                    self.cell_checkbox(xs[c], top, widths[c], height, *checked);
+                    continue;
+                }
                 Some(Cell::FillIn) => {
                     // A fill-in line along the cell's bottom inset.
                     self.push_fill_in_line(c, xs, widths, style, top + height);
@@ -601,12 +694,18 @@ impl Engine<'_> {
                 continue;
             }
             let avail = self.cell_available_width(widths[c], c, style);
-            let words = self.tokenize(cell, false, style.italic, body);
+            let words = self.tokenize(cell, style.bold, style.italic, body);
             let lines = self.wrap(words, avail, body);
-            let mut top_of_text = self.cell_text_top(top, height, lines.len(), style);
+            let mut top_of_text = self.cell_text_top(top, height, lines.len(), style, body);
             for line in &lines {
                 let x = self.line_x(line, c, xs, widths, style);
-                self.draw_line(line, x, top_of_text, body, text_color);
+                self.draw_line(
+                    line,
+                    x,
+                    top_of_text,
+                    body,
+                    style.cell(c).color.unwrap_or(text_color),
+                );
                 top_of_text += line_h;
             }
         }
@@ -632,22 +731,22 @@ impl Engine<'_> {
         tags: &[Tagging],
         header: Option<&HeaderRepeat>,
     ) {
-        let body = style.size;
-        let line_h = body * self.theme.spacing.line_height;
-        let inset_y = self.theme.table.inset_y;
+        let inset_y = style.inset_y;
+        let line_h = (self.fragment_height(style, columns) - 2.0 * inset_y).max(FIT_EPSILON);
         let text_color = self.theme.palette.text;
 
         // Wrap every text cell once, up front; the shared cursor below walks
         // all columns in lockstep, one page-sized batch of lines at a time.
         let cell_lines: Vec<Vec<Vec<Word>>> = (0..columns)
             .map(|c| {
+                let body = style.size(c);
                 let inlines = cells.get(c).map(Cell::inlines).unwrap_or(&[]);
                 if inlines.is_empty() {
                     return Vec::new();
                 }
                 let avail = self.cell_available_width(widths[c], c, style);
                 self.wrap(
-                    self.tokenize(inlines, false, style.italic, body),
+                    self.tokenize(inlines, style.bold, style.italic, body),
                     avail,
                     body,
                 )
@@ -677,6 +776,12 @@ impl Engine<'_> {
 
             for c in 0..columns {
                 self.current_tag = tags[c];
+                let body = style.size(c);
+                if consumed == 0.0
+                    && let Some(Cell::Checkbox(checked)) = cells.get(c)
+                {
+                    self.cell_checkbox(xs[c], top, widths[c], height, *checked);
+                }
                 if matches!(cells.get(c), Some(Cell::FillIn)) {
                     // The fill-in line lands on the final fragment's bottom.
                     if last {
@@ -689,7 +794,13 @@ impl Engine<'_> {
                 let mut top_of_text = top + inset_y;
                 for line in &lines[cursor.min(end)..end] {
                     let x = self.line_x(line, c, xs, widths, style);
-                    self.draw_line(line, x, top_of_text, body, text_color);
+                    self.draw_line(
+                        line,
+                        x,
+                        top_of_text,
+                        body,
+                        style.cell(c).color.unwrap_or(text_color),
+                    );
                     top_of_text += line_h;
                 }
             }
@@ -703,6 +814,30 @@ impl Engine<'_> {
             self.new_page();
             if let Some(header) = header {
                 self.emit_repeated_header(header, xs, widths, columns);
+            }
+        }
+    }
+
+    fn cell_checkbox(&mut self, x: f32, y: f32, w: f32, h: f32, checked: bool) {
+        let side = self.theme.checkbox.table_side(checked).min(w).min(h);
+        self.draw_checkbox(
+            x + (w - side) / 2.0,
+            y + (h - side) / 2.0,
+            side,
+            checked,
+            self.current_tag,
+        );
+    }
+
+    fn borders(&mut self, x: f32, y: f32, w: f32, h: f32, borders: Borders) {
+        for (rule, a, b) in [
+            (borders.top, (x, y), (x + w, y)),
+            (borders.bottom, (x, y + h), (x + w, y + h)),
+            (borders.left, (x, y), (x, y + h)),
+            (borders.right, (x + w, y), (x + w, y + h)),
+        ] {
+            if let Some(rule) = rule {
+                self.push(super::rule_element(rule, a, b));
             }
         }
     }
@@ -728,6 +863,39 @@ impl Engine<'_> {
                 fill,
             });
         }
+        let Some(format) = style.format else { return };
+        for c in 0..columns {
+            if let Some(fill) = style.cell(c).background {
+                self.push(Element::Rect {
+                    x: xs[c],
+                    y: top,
+                    w: widths[c],
+                    h: height,
+                    fill,
+                });
+            }
+        }
+        for c in 0..columns {
+            let cell = style.cell(c);
+            let x = xs[c];
+            self.borders(x, top, widths[c], height, cell.borders);
+            if c > 0
+                && let Some(rule) = format.separators
+            {
+                self.push(super::rule_element(rule, (x, top), (x, top + height)));
+            }
+            if let Some(rule) = cell.center_rule {
+                let y = top + height / 2.;
+                self.push(super::rule_element(rule, (x, y), (x + widths[c], y)));
+            }
+            if let Some((n, rule)) = cell.subdivisions {
+                for j in 1..n {
+                    let at = x + widths[c] * f32::from(j) / f32::from(n);
+                    self.push(super::rule_element(rule, (at, top), (at, top + height)));
+                }
+            }
+        }
+        self.borders(xs[0], top, widths.iter().sum(), height, format.borders);
     }
 
     /// Push a fill-in cell's line, spanning column `c` along its bottom inset;
@@ -740,10 +908,12 @@ impl Engine<'_> {
         style: &RowStyle,
         bottom: f32,
     ) {
-        let y = bottom - self.theme.table.inset_y;
+        let y = bottom - style.inset_y;
         let x0 = xs[c] + self.cell_inset_left(c, style);
-        let x1 = xs[c] + widths[c] - self.theme.table.inset_x;
+        let x1 = xs[c] + widths[c] - style.inset(c);
         self.push(Element::Stroke {
+            actual_text: None,
+            dotted: false,
             points: vec![(x0, y), (x1, y)],
             width: 0.7,
             color: self.theme.palette.text,
@@ -762,19 +932,25 @@ impl Engine<'_> {
     /// em box with its leading, so short cells sit optically centered instead of
     /// riding high. For multi-line cells that band spans the first line's cap
     /// top to the last line's baseline.
-    fn cell_text_top(&self, top: f32, height: f32, lines: usize, style: &RowStyle) -> f32 {
-        let body = style.size;
+    fn cell_text_top(
+        &self,
+        top: f32,
+        height: f32,
+        lines: usize,
+        style: &RowStyle,
+        body: f32,
+    ) -> f32 {
         let line_h = body * self.theme.spacing.line_height;
-        let inset_y = self.theme.table.inset_y;
+        let inset_y = style.inset_y;
         match style.valign {
             VerticalAlign::Top => top + inset_y,
             VerticalAlign::Middle => {
                 let cap = self.fonts.cap_height(Style::Regular, body);
                 let band = cap + (lines as f32 - 1.0) * line_h;
                 let first_baseline = top + (height - band) / 2.0 + cap;
-                first_baseline - self.fonts.ascent(Style::Regular, body)
+                first_baseline - self.baseline_offset(body)
             }
-            VerticalAlign::Bottom => top + height - inset_y - lines as f32 * line_h,
+            VerticalAlign::Bottom => top + height - inset_y - self.text_height(lines, body),
         }
     }
 
@@ -786,10 +962,10 @@ impl Engine<'_> {
             Align::Left => xs[c] + inset_left,
             Align::Center => {
                 let avail = self.cell_available_width(widths[c], c, style);
-                xs[c] + inset_left + (avail - self.line_width(line, style.size)) / 2.0
+                xs[c] + inset_left + (avail - self.line_width(line, style.size(c))) / 2.0
             }
             Align::Right => {
-                xs[c] + widths[c] - self.theme.table.inset_x - self.line_width(line, style.size)
+                xs[c] + widths[c] - style.inset(c) - self.line_width(line, style.size(c))
             }
         }
     }
@@ -798,12 +974,12 @@ impl Engine<'_> {
         if style.flush_first_column && column == 0 {
             0.0
         } else {
-            self.theme.table.inset_x
+            style.inset(column)
         }
     }
 
     fn cell_available_width(&self, width: f32, column: usize, style: &RowStyle) -> f32 {
-        (width - self.cell_inset_left(column, style) - self.theme.table.inset_x).max(1.0)
+        (width - self.cell_inset_left(column, style) - style.inset(column)).max(1.0)
     }
 
     /// Cumulative left edges of columns given their widths, starting at the left

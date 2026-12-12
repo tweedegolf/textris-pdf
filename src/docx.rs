@@ -221,6 +221,23 @@ fn append_block<S: BlockSink>(sink: S, block: &Block, theme: &Theme) -> S {
                     .width(width, WidthType::Dxa),
             )
         }
+        Block::Rule(_) | Block::VerticalFill => sink,
+        Block::Display {
+            content,
+            style,
+            level,
+        } => {
+            let (size, bold, align) = style.resolve(theme);
+            let mut p = text_paragraph(content, size, bold, false, palette).align(alignment(align));
+            if let Some(level) = level {
+                p = p.outline_lvl(usize::from(level.saturating_sub(1)).min(8));
+            }
+            sink.push_paragraph(p)
+        }
+        Block::Columns { columns, .. } => columns
+            .iter()
+            .flatten()
+            .fold(sink, |s, b| append_block(s, b, theme)),
         Block::PageBreak => {
             sink.push_paragraph(Paragraph::new().add_run(Run::new().add_break(BreakType::Page)))
         }
@@ -394,6 +411,7 @@ fn column_metrics(table: &Table, column: usize, size: f32) -> (f32, f32) {
                 let w = FILL_IN_CELL.len() as f32 * UNDERSCORE_ADVANCE * size;
                 (w, w)
             }
+            Cell::Checkbox(_) => (size, size),
             Cell::Blank | Cell::Spacer(_) => (0.0, 0.0),
         };
         min = min.max(cell_min);
@@ -503,6 +521,9 @@ fn cell_paragraph(
         Some(Cell::Text(inlines)) => inlines.iter().fold(paragraph, |p, inline| {
             p.add_run(build_run(inline, size, base_bold, base_italic, palette))
         }),
+        Some(Cell::Checkbox(checked)) => {
+            paragraph.add_run(Run::new().add_text(if *checked { "[x]" } else { "[ ]" }))
+        }
         Some(Cell::FillIn) => {
             paragraph.add_run(Run::new().add_text(FILL_IN_CELL).size(half_points(size)))
         }

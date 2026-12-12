@@ -15,6 +15,7 @@ use crate::{
     fonts::Style,
     layout::{Element, Engine, FIT_EPSILON, Tagging, TextElement},
     model::Inline,
+    theme::Align,
 };
 
 /// What a [`Word`] stands for.
@@ -125,6 +126,23 @@ fn append_glyphs(out: &mut Vec<KrillaGlyph>, glyphs: &[KrillaGlyph], offset: usi
 }
 
 impl Engine<'_> {
+    pub(super) fn baseline_offset(&self, size: f32) -> f32 {
+        if self.theme.spacing.trim_leading {
+            self.fonts.cap_height(Style::Regular, size)
+        } else {
+            self.fonts.ascent(Style::Regular, size)
+        }
+    }
+
+    pub(super) fn text_height(&self, lines: usize, size: f32) -> f32 {
+        let advance = size * self.theme.spacing.line_height;
+        if lines > 0 && self.theme.spacing.trim_leading {
+            self.baseline_offset(size) + (lines - 1) as f32 * advance
+        } else {
+            lines as f32 * advance
+        }
+    }
+
     /// The height a paragraph of inlines would occupy at the given width.
     pub(super) fn paragraph_height(
         &self,
@@ -135,7 +153,7 @@ impl Engine<'_> {
         width: f32,
     ) -> f32 {
         let lines = self.paragraph_lines(inlines, size, bold, italic, width);
-        lines as f32 * size * self.theme.spacing.line_height
+        self.text_height(lines, size)
     }
 
     /// The number of lines a paragraph of inlines wraps to at the given width.
@@ -153,24 +171,39 @@ impl Engine<'_> {
 
     /// Lay out flowing text across the full content width, breaking pages as
     /// needed, without leaving a widow or orphan (see [`kept_lines`]).
+    /// Return the page and top of the first line for bookmarks and rules.
     pub(super) fn layout_paragraph(
         &mut self,
         inlines: &[Inline],
         size: f32,
         bold: bool,
-        italic: bool,
+        align: Align,
         color: rgb::Color,
-    ) {
-        let words = self.tokenize(inlines, bold, italic, size);
+    ) -> (usize, f32) {
+        let words = self.tokenize(inlines, bold, false, size);
         let lines = self.wrap(words, self.width(), size);
+        self.ensure(self.text_height(kept_lines(0, lines.len()), size));
+        let start = (self.pages.len() - 1, self.y);
         let line_h = size * self.theme.spacing.line_height;
         let content_left = self.left;
         for (index, line) in lines.iter().enumerate() {
-            self.ensure(kept_lines(index, lines.len()) as f32 * line_h);
+            if index > 0 {
+                self.ensure(self.text_height(kept_lines(index, lines.len()), size));
+            }
             let top = self.y;
-            self.draw_line(line, content_left, top, size, color);
-            self.y += line_h;
+            let x = match align {
+                Align::Left => content_left,
+                Align::Center => content_left + (self.width() - self.line_width(line, size)) / 2.0,
+                Align::Right => self.right - self.line_width(line, size),
+            };
+            self.draw_line(line, x, top, size, color);
+            self.y += if index + 1 == lines.len() {
+                self.text_height(1, size)
+            } else {
+                line_h
+            };
         }
+        start
     }
 
     /// Draw `text` on one line from `x`, in `style` where its face has the
@@ -251,7 +284,7 @@ impl Engine<'_> {
         size: f32,
         color: rgb::Color,
     ) {
-        let baseline = top + self.fonts.ascent(Style::Regular, size);
+        let baseline = top + self.baseline_offset(size);
         let mut x = x_left;
         for (i, run) in runs(line).enumerate() {
             if i > 0 {
@@ -262,6 +295,8 @@ impl Engine<'_> {
             if run[0].kind == WordKind::FillIn {
                 let width = run[0].width;
                 self.push(Element::Stroke {
+                    actual_text: None,
+                    dotted: false,
                     points: vec![(x, baseline), (x + width, baseline)],
                     width: 0.7,
                     color: run_color,

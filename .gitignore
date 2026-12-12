@@ -10,3 +10,5 @@ Cargo.lock
 
 # Trunk's build output for the web editor.
 textris-web-editor/dist/
+
+/abacus-example/

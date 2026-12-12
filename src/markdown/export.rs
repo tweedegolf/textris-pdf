@@ -133,11 +133,19 @@ fn render_blocks(blocks: &[Block]) -> String {
 /// Render one block, or `None` for a block that has no Markdown representation.
 fn render_block(block: &Block) -> Option<String> {
     let markdown = match block {
-        Block::Heading { level, content, .. } => {
+        Block::Heading { level, content, .. }
+        | Block::Display {
+            level: Some(level),
+            content,
+            ..
+        } => {
             let hashes = "#".repeat((*level).clamp(1, 6) as usize);
             format!("{hashes} {}", heading_text(content))
         }
-        Block::Paragraph(inlines) => hard_breaks(&render_inlines(inlines, InlineContext::Flow)),
+        Block::Display {
+            content: inlines, ..
+        }
+        | Block::Paragraph(inlines) => hard_breaks(&render_inlines(inlines, InlineContext::Flow)),
         Block::Table(table) => render_table(table),
         Block::TaskList(items) => items
             .iter()
@@ -161,7 +169,12 @@ fn render_block(block: &Block) -> Option<String> {
         Block::Box { content, .. } => blockquote(&render_blocks(content)),
         // No Markdown equivalent: a page break is a print-only concept and a
         // spacer's blank line is already implied by the block separation.
-        Block::PageBreak | Block::Spacer(_) => return None,
+        Block::Columns { columns, .. } => columns
+            .iter()
+            .map(|c| render_blocks(c))
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        Block::Rule(_) | Block::VerticalFill | Block::PageBreak | Block::Spacer(_) => return None,
     };
     Some(markdown)
 }
@@ -241,6 +254,7 @@ fn cell_text(cell: Option<&Cell>) -> String {
         Some(Cell::Text(inlines)) => {
             render_inlines(inlines, InlineContext::Cell).replace('\n', "<br>")
         }
+        Some(Cell::Checkbox(checked)) => if *checked { "[x]" } else { "[ ]" }.to_owned(),
         Some(Cell::FillIn) => "________".to_string(),
         _ => String::new(),
     }

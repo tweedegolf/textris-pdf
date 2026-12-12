@@ -26,12 +26,11 @@ impl Engine<'_> {
 
     pub(super) fn task_item_height(&self, item: &TaskItem, width: f32) -> f32 {
         let size = self.theme.font_size.body;
-        let line_h = size * self.theme.spacing.line_height;
-        let box_size = self.theme.checkbox.size;
-        let text_width = width - box_size - self.theme.checkbox.gap;
+        let box_size = self.theme.checkbox.side(item.checked);
+        let text_width = width - self.theme.checkbox.slot() - self.theme.checkbox.gap;
         let words = self.tokenize(&item.content, false, false, size);
         let lines = self.wrap(words, text_width, size);
-        (lines.len() as f32 * line_h).max(box_size)
+        (self.text_height(lines.len(), size)).max(box_size)
     }
 
     pub(super) fn layout_task_list(&mut self, items: &[TaskItem]) {
@@ -53,16 +52,15 @@ impl Engine<'_> {
 
     fn layout_task_item(&mut self, item: &TaskItem, body_tag: Tagging) {
         let size = self.theme.font_size.body;
-        let line_h = size * self.theme.spacing.line_height;
-        let box_size = self.theme.checkbox.size;
+        let box_size = self.theme.checkbox.side(item.checked);
         let content_left = self.left;
-        let text_x = content_left + box_size + self.theme.checkbox.gap;
+        let text_x = content_left + self.theme.checkbox.slot() + self.theme.checkbox.gap;
         let text_width = self.right - text_x;
         let text_color = self.theme.palette.text;
 
         let words = self.tokenize(&item.content, false, false, size);
         let lines = self.wrap(words, text_width, size);
-        let content_h = lines.len() as f32 * line_h;
+        let content_h = self.text_height(lines.len(), size);
 
         // Keep the item together when it fits a page; a taller item flows
         // line by line below.
@@ -73,15 +71,28 @@ impl Engine<'_> {
         // band (cap top to baseline) - not the line box, whose extra leading
         // all sits below the baseline and would push the box too low.
         let cap = self.fonts.cap_height(Style::Regular, size);
-        let band_center = top + self.fonts.ascent(Style::Regular, size) - cap / 2.0;
+        if self.theme.spacing.trim_leading && lines.len() <= 1 {
+            self.y += (box_size - content_h).max(0.0) / 2.0;
+        }
+        let band_center = self.y + self.baseline_offset(size) - cap / 2.0;
         let box_y = band_center - box_size / 2.0;
-        self.draw_checkbox(content_left, box_y, box_size, item.checked);
+        self.draw_checkbox(
+            content_left + (self.theme.checkbox.slot() - box_size) / 2.,
+            box_y,
+            box_size,
+            item.checked,
+            Tagging::Artifact,
+        );
 
         self.current_tag = body_tag;
-        for line in &lines {
-            self.ensure(line_h);
+        for (i, line) in lines.iter().enumerate() {
+            self.ensure(self.text_height(1, size));
             self.draw_line(line, text_x, self.y, size, text_color);
-            self.y += line_h;
+            self.y += if i + 1 == lines.len() {
+                self.text_height(1, size)
+            } else {
+                size * self.theme.spacing.line_height
+            };
         }
         // A short item is still at least as tall as its checkbox; a single
         // line never breaks, so `top` is on the current page here.
@@ -90,7 +101,11 @@ impl Engine<'_> {
         }
     }
 
-    fn draw_checkbox(&mut self, x: f32, y: f32, size: f32, checked: bool) {
+    pub(super) fn draw_checkbox(&mut self, x: f32, y: f32, size: f32, checked: bool, tag: Tagging) {
+        let actual_text = match tag {
+            Tagging::Content(id) => Some((id, if checked { "[x]" } else { "[ ]" })),
+            Tagging::Artifact => None,
+        };
         let color = self.theme.palette.text;
         if checked {
             self.push(Element::Rect {
@@ -102,6 +117,8 @@ impl Engine<'_> {
             });
             let width = self.theme.checkbox.check_width;
             self.push(Element::Stroke {
+                actual_text,
+                dotted: false,
                 points: vec![
                     (x + 0.22 * size, y + 0.52 * size),
                     (x + 0.42 * size, y + 0.72 * size),
@@ -113,6 +130,8 @@ impl Engine<'_> {
             });
         } else {
             self.push(Element::Stroke {
+                actual_text,
+                dotted: self.theme.checkbox.dotted,
                 points: vec![(x, y), (x + size, y), (x + size, y + size), (x, y + size)],
                 width: 0.5,
                 color,
@@ -158,10 +177,9 @@ impl Engine<'_> {
     /// with the text `indent` from the content edge.
     pub(super) fn marker_item_height(&self, item: &[Inline], indent: f32, width: f32) -> f32 {
         let size = self.theme.font_size.body;
-        let line_h = size * self.theme.spacing.line_height;
         let words = self.tokenize(item, false, false, size);
         let lines = self.wrap(words, width - indent, size);
-        (lines.len() as f32 * line_h).max(line_h)
+        (self.text_height(lines.len(), size)).max(self.text_height(1, size))
     }
 
     pub(super) fn layout_bullet_list(&mut self, items: &[Vec<Inline>]) {
@@ -200,7 +218,6 @@ impl Engine<'_> {
         marker: impl Fn(usize) -> String,
     ) {
         let size = self.theme.font_size.body;
-        let line_h = size * self.theme.spacing.line_height;
         let content_left = self.left;
         let text_x = content_left + indent;
         let text_width = self.right - text_x;
@@ -216,7 +233,7 @@ impl Engine<'_> {
             let lines = self.wrap(words, text_width, size);
             // Keep the item together when it fits a page; a taller item flows
             // line by line below.
-            self.ensure((lines.len() as f32 * line_h).max(line_h));
+            self.ensure((self.text_height(lines.len(), size)).max(self.text_height(1, size)));
             let top = self.y;
 
             self.structure.open(StructTag::ListItem);
@@ -230,7 +247,7 @@ impl Engine<'_> {
                 content_left
             };
             let label_id = self.structure.leaf(StructTag::Label);
-            let baseline = top + self.fonts.ascent(Style::Regular, size);
+            let baseline = top + self.baseline_offset(size);
             self.draw_text(
                 Style::Regular,
                 &label,
@@ -244,10 +261,14 @@ impl Engine<'_> {
             // The wrapped item text: the body.
             let body_id = self.structure.leaf(StructTag::Body);
             self.current_tag = Tagging::Content(body_id);
-            for line in &lines {
-                self.ensure(line_h);
+            for (i, line) in lines.iter().enumerate() {
+                self.ensure(self.text_height(1, size));
                 self.draw_line(line, text_x, self.y, size, text_color);
-                self.y += line_h;
+                self.y += if i + 1 == lines.len() {
+                    self.text_height(1, size)
+                } else {
+                    size * self.theme.spacing.line_height
+                };
             }
 
             self.structure.close();

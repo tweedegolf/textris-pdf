@@ -350,11 +350,20 @@ fn draw_element(
             width,
             color,
             closed,
+            dotted,
+            actual_text,
         } => {
-            surface.start_tagged(ContentTag::Artifact(Artifact::with_kind(
-                ArtifactType::Layout,
-            )));
-            draw_stroke(surface, points, *width, *color, *closed);
+            if let Some((node, label)) = actual_text {
+                let id = surface.start_tagged(ContentTag::Span(
+                    SpanTag::empty().with_actual_text(Some(label)),
+                ));
+                idents[*node].push(id);
+            } else {
+                surface.start_tagged(ContentTag::Artifact(Artifact::with_kind(
+                    ArtifactType::Layout,
+                )));
+            }
+            draw_stroke(surface, points, *width, *color, *closed, *dotted);
             surface.end_tagged();
         }
     }
@@ -392,6 +401,7 @@ fn draw_stroke(
     width: f32,
     color: rgb::Color,
     closed: bool,
+    dotted: bool,
 ) {
     if points.len() < 2 {
         return;
@@ -406,7 +416,14 @@ fn draw_stroke(
     }
     if let Some(path) = builder.finish() {
         surface.set_fill(None);
-        surface.set_stroke(Some(solid_stroke(color, width)));
+        let mut stroke = solid_stroke(color, width);
+        if dotted {
+            stroke.dash = Some(krilla::paint::StrokeDash {
+                array: vec![width, width * 2.0],
+                offset: 0.0,
+            });
+        }
+        surface.set_stroke(Some(stroke));
         surface.draw_path(&path);
     }
 }
@@ -426,45 +443,74 @@ fn draw_chrome(
     total: usize,
     artifact: ArtifactType,
 ) {
-    let size = theme.font_size.chrome;
-    let page_theme = &theme.page;
-
-    if let Some(content) = &chrome.left {
+    let footer = matches!(artifact, ArtifactType::Footer);
+    let geometry = &theme.page;
+    for (slot, content) in [&chrome.left, &chrome.center, &chrome.right]
+        .into_iter()
+        .enumerate()
+    {
+        let Some(content) = content else { continue };
+        let size = if footer && slot == 2 {
+            geometry.footer_right_size
+        } else {
+            None
+        }
+        .unwrap_or(theme.font_size.chrome);
         let spans = content.resolve(page, total);
-        draw_spans(
-            surface,
-            fonts,
-            theme,
-            &spans,
-            page_theme.content_left(),
-            baseline,
-            size,
-            artifact,
-        );
-    }
-    if let Some(content) = &chrome.center {
-        let spans = content.resolve(page, total);
-        let width = spans_width(&spans, fonts, size);
-        let x = page_theme.content_left() + (page_theme.content_width() - width) / 2.0;
-        draw_spans(surface, fonts, theme, &spans, x, baseline, size, artifact);
-    }
-    if let Some(content) = &chrome.right {
-        let spans = content.resolve(page, total);
-        let width = spans_width(&spans, fonts, size);
-        draw_spans(
-            surface,
-            fonts,
-            theme,
-            &spans,
-            page_theme.content_right() - width,
-            baseline,
-            size,
-            artifact,
-        );
+        let lines = if geometry.chrome_line_height.is_some() {
+            chrome_lines(spans)
+        } else {
+            vec![spans]
+        };
+        let advance = |line: &Vec<Inline>| {
+            if line.is_empty() {
+                geometry.chrome_blank_height
+            } else {
+                None
+            }
+            .or(geometry.chrome_line_height)
+            .unwrap_or(0.0)
+        };
+        let mut y = if footer {
+            baseline - lines.iter().take(lines.len() - 1).map(advance).sum::<f32>()
+        } else {
+            baseline
+        };
+        for line in lines {
+            let x = match slot {
+                0 => geometry.content_left(),
+                1 => {
+                    geometry.content_left()
+                        + (geometry.content_width() - spans_width(&line, fonts, size)) / 2.0
+                }
+                _ => geometry.content_right() - spans_width(&line, fonts, size),
+            };
+            draw_spans(surface, fonts, theme, &line, x, y, size, artifact);
+            y += advance(&line);
+        }
     }
 }
 
-/// Chrome is a single line: fold the whitespace that separates words in body
+fn chrome_lines(spans: Vec<Inline>) -> Vec<Vec<Inline>> {
+    let mut lines = vec![vec![]];
+    for mut span in spans {
+        let text = std::mem::take(&mut span.text);
+        for (i, part) in text.split('\n').enumerate() {
+            if i > 0 {
+                lines.push(vec![]);
+            }
+            if !part.is_empty() || span.fill_in.is_some() {
+                lines.last_mut().unwrap().push(Inline {
+                    text: part.into(),
+                    ..span.clone()
+                });
+            }
+        }
+    }
+    lines
+}
+
+/// Within each line of chrome, fold the whitespace that separates words in body
 /// text (including the hard breaks it honors there) to a space and drop other
 /// control characters, which have no glyph and would fail shaping.
 /// Typographic spaces keep their own width, as in body text.
@@ -529,6 +575,7 @@ fn draw_spans(
                 &[(x, baseline), (x + width, baseline)],
                 0.7,
                 color,
+                false,
                 false,
             );
             x += width;
@@ -690,6 +737,18 @@ fn solid_stroke(color: rgb::Color, width: f32) -> Stroke {
 #[cfg(test)]
 mod tests {
     use super::chrome_text;
+
+    #[test]
+    fn multiline_chrome_preserves_style_and_empty_lines() {
+        let mut span = super::Inline::new("one\n\ntwo");
+        span.bold = true;
+        let lines = super::chrome_lines(vec![span, super::Inline::new(" more")]);
+        assert_eq!(lines.len(), 3);
+        assert!(lines[1].is_empty());
+        assert!(lines[2][0].bold);
+        assert_eq!(lines[2][0].text, "two");
+        assert_eq!(lines[2][1].text, " more");
+    }
 
     #[test]
     fn chrome_text_folds_breaks_and_keeps_typographic_spaces() {

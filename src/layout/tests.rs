@@ -2572,3 +2572,218 @@ fn table_rows_sized_to_the_page_fill_it_exactly() {
         }
     }
 }
+
+#[test]
+fn columns_preserve_reading_order_and_balance_before_bottom_aligned_total() {
+    use crate::{model::Inline, theme::TextStyle};
+    let p = |s| Block::Paragraph(vec![Inline::new(s)]);
+    let mut doc = Document::default();
+    doc.theme.spacing.trim_leading = true;
+    doc.theme.page.margin_bottom = Some(92.);
+    doc.blocks = vec![
+        Block::Columns {
+            columns: vec![vec![p("Left"), p("Below")], vec![p("Right")]],
+            gap: 18.,
+        },
+        p("After"),
+        Block::VerticalFill,
+        Block::Display {
+            content: vec![Inline::new("Total")],
+            level: None,
+            style: TextStyle::Custom {
+                size: 15.,
+                bold: true,
+                align: Align::Right,
+            },
+        },
+        Block::PageBreak,
+        p("Next"),
+    ];
+    let fonts = test_fonts();
+    let pages = layout(&doc, &fonts);
+    assert_eq!(pages.block_pages, [0, 0, 0, 0, 1, 1]);
+    let runs = texts(&pages[0]);
+    assert_eq!(
+        runs.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(),
+        ["Left", "Below", "Right", "After", "Total"]
+    );
+    assert_eq!(runs[0].baseline, runs[2].baseline);
+    let page = &doc.theme.page;
+    assert!((runs[2].x - runs[0].x - (page.content_width() + 18.) / 2.).abs() < FIT_EPSILON);
+    assert!(runs[3].baseline > runs[1].baseline);
+    assert!((runs[4].baseline - page.content_bottom()).abs() < FIT_EPSILON);
+    assert!(
+        (runs[4].x + fonts.measure(Style::Bold, "Total", 15.) - page.content_right()).abs()
+            < FIT_EPSILON
+    );
+}
+
+#[test]
+fn oversized_columns_flow_in_order_without_overprinting() {
+    use crate::model::Inline;
+    let p = |s| Block::Paragraph(vec![Inline::new(s)]);
+    let mut doc = Document::default();
+    doc.theme.page.height = 2. * doc.theme.page.margin_y + 80.;
+    doc.blocks.push(Block::Columns {
+        columns: vec![vec![p("Long"); 15], vec![p("Last")]],
+        gap: 10.,
+    });
+    let fonts = test_fonts();
+    let pages = layout(&doc, &fonts);
+    assert!(pages.len() > 1);
+    let mut count = 0;
+    for page in pages.iter() {
+        let mut previous = 0.;
+        for text in texts(page) {
+            assert_eq!(text.x, doc.theme.page.content_left());
+            assert!(text.baseline > previous && text.baseline <= doc.theme.page.content_bottom());
+            previous = text.baseline;
+            count += 1;
+        }
+    }
+    assert_eq!(count, 16);
+    assert_eq!(texts(pages.last().unwrap()).last().unwrap().text, "Last");
+}
+
+#[test]
+fn themed_form_tables_repeat_headers_and_tag_each_checkbox_once() {
+    use crate::{
+        model::{Cell, Inline, Table},
+        theme::{CellStyle, Rule, TableFormat},
+    };
+    let mut doc = Document {
+        title: Some("Checklist".into()),
+        ..Default::default()
+    };
+    let theme = &mut doc.theme;
+    theme.spacing.trim_leading = true;
+    theme.page.height = 2. * theme.page.margin_y + 108.;
+    theme.checkbox.table_size = Some(10.);
+    let mut format = TableFormat::default();
+    format.header.bold = true;
+    format.header.italic = Some(false);
+    format.header.font_size = Some(9.);
+    format.body.min_height = Some(24.);
+    let rule = Rule {
+        color: theme.palette.text,
+        width: 0.5,
+        dotted: true,
+    };
+    format.body.cells = vec![
+        CellStyle {
+            inset_x: Some(18.),
+            background: Some(theme.palette.highlight),
+            ..Default::default()
+        },
+        CellStyle {
+            subdivisions: Some((3, rule)),
+            ..Default::default()
+        },
+    ];
+    theme.table.format = Some(Box::new(format));
+    doc.blocks.push(Block::Table(Table {
+        headers: vec![
+            Cell::Text(vec![Inline::new("Check")]),
+            Cell::Text(vec![Inline::new("Code")]),
+        ],
+        rows: (0..7)
+            .map(|i| vec![Cell::Checkbox(i % 2 == 0), Cell::Blank])
+            .collect(),
+        style: TableStyle::data(),
+    }));
+    let fonts = test_fonts();
+    let pages = layout(&doc, &fonts);
+    assert!(pages.len() > 1);
+    let mut labels = vec![];
+    let mut dividers = 0;
+    for (i, page) in pages.iter().enumerate() {
+        let header = texts(page)[0];
+        assert_eq!(header.text, "Check");
+        assert_eq!(header.style, Style::Bold);
+        assert_eq!(header.size, 9.);
+        assert_eq!(header.tag == Tagging::Artifact, i != 0);
+        for element in &page.elements {
+            match element {
+                Element::Stroke {
+                    actual_text: Some((_, label)),
+                    ..
+                } => labels.push(*label),
+                Element::Stroke { dotted: true, .. } => dividers += 1,
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(labels, ["[x]", "[ ]", "[x]", "[ ]", "[x]", "[ ]", "[x]"]);
+    assert_eq!(dividers, 14);
+    crate::render::render(&pages, &doc, &fonts).unwrap();
+}
+
+#[test]
+fn fixed_layout_wraps_long_words_without_moving_writing_fields() {
+    use crate::{model::Table, theme::TableFormat};
+    let fonts = test_fonts();
+    let theme = Theme::default();
+    let engine = Engine::new(&fonts, &theme);
+    let mut table = Table {
+        style: TableStyle {
+            format: Some(Box::new(TableFormat {
+                fixed_layout: true,
+                ..Default::default()
+            })),
+            columns: ColumnWidths::custom([ColumnWidth::Fraction(1), ColumnWidth::Absolute(60.)]),
+            ..TableStyle::data()
+        },
+        headers: vec![cell("Name"), cell("Count")],
+        rows: vec![vec![cell("A"), cell("")]],
+    };
+    let before = engine.table_height(&table, 180.);
+    table.rows[0][0] = cell("AnExtremelyLongUnbrokenNameThatWouldChangeTheColumnWidths");
+    assert_eq!(engine.column_widths(&table, 2, 180.), [120., 60.]);
+    assert!(engine.table_height(&table, 180.) > before);
+}
+
+#[test]
+fn display_typography_is_independent_of_outline_level() {
+    use crate::{
+        model::Inline,
+        theme::{Rule, TextStyle},
+    };
+    let mut doc = Document::default();
+    doc.theme.headings[2].left_rule = Some((Rule::solid(1., doc.theme.palette.text), 4., 2.));
+    doc.blocks = vec![
+        Block::Display {
+            level: None,
+            content: vec![Inline::new("Callout")],
+            style: TextStyle::Heading(3),
+        },
+        Block::Spacer(doc.theme.page.content_bottom() - doc.theme.page.content_top()),
+        Block::Display {
+            level: Some(1),
+            content: vec![Inline::new("Title")],
+            style: TextStyle::Custom {
+                size: 25.,
+                bold: true,
+                align: Align::Center,
+            },
+        },
+    ];
+    let fonts = test_fonts();
+    let pages = layout(&doc, &fonts);
+    assert_eq!(pages.outline.len(), 1);
+    let entry = &pages.outline[0];
+    assert_eq!(
+        (entry.title.as_str(), entry.level, entry.page_index),
+        ("Title", 1, 1)
+    );
+    assert_eq!(entry.y, doc.theme.page.content_top());
+    assert!(matches!(
+        pages.structure[0],
+        StructNode::Leaf {
+            tag: StructTag::Paragraph,
+            ..
+        }
+    ));
+    assert!(pages[0].elements.iter().any(
+        |e| matches!(e,Element::Stroke{points,..} if points[0].0==doc.theme.page.content_left()-4.)
+    ));
+}

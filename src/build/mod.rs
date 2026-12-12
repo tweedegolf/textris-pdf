@@ -65,8 +65,8 @@ mod text;
 #[cfg(feature = "markdown-parser")]
 pub(crate) use text::normalize;
 pub use text::{
-    IntoCell, IntoText, Text, blank, bold, cell, fill_in, italic, mono, muted, section_ref, spacer,
-    text,
+    IntoCell, IntoText, Text, blank, bold, cell, checkbox, fill_in, italic, mono, muted,
+    section_ref, spacer, text,
 };
 
 use std::{io, path::Path};
@@ -313,7 +313,7 @@ impl Textris {
     /// rows, with an italic header and zebra-striped body.
     ///
     /// Each header and cell is any [`IntoCell`]: plain strings and rich
-    /// [`Text`] become text cells, and the [`cell`], [`fill_in`], [`blank`]
+    /// [`Text`] become text cells, and the [`cell`], [`checkbox`], [`fill_in`], [`blank`]
     /// and [`spacer`] helpers build the special cells. Because array literals
     /// must be homogeneous, mix kinds by wrapping every cell in a helper so
     /// the element type is uniform, e.g. `[text("1"), mono("18 cm")]` or

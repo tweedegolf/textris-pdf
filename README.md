@@ -253,8 +253,9 @@ What that gives you, for free, from the ordinary builder calls:
   with header cells scoped to their column) are emitted as a structure tree in
   reading order, independent of where things land on the page.
 - **Marked content everywhere.** Text is tagged content linked to its structure
-  node; backgrounds, rules, checkboxes and the running header/footer are marked
-  as artifacts and excluded from the reading order. A table header repeated atop
+  node. Checkbox cells provide `[x]` or `[ ]` as PDF replacement text. Backgrounds,
+  rules, task list markers and the running header/footer are marked as
+  artifacts and excluded from the reading order. A table header repeated atop
   a continuation page is tagged once and redrawn as an artifact, so assistive
   technology reads it a single time.
 - **Metadata & navigation.** The document title (shown by viewers), language,
@@ -390,6 +391,75 @@ doc.table_styled(&plain, ["a", "b"], [[text("1"), text("2")]]); // referenced st
 doc.table(["a", "b"], [[text("1"), text("2")]]);                // built-in data
 doc.label_table([["Observer", "Value"]]);                       // built-in label
 ```
+
+### Styling Markdown forms
+
+Ordinary headings, task lists, blockquotes and pipe tables can carry the
+content of a form. Give all tables the same PDF treatment with
+`theme.table.format`. A specific `TableStyle::format` replaces that default
+for one table. Column alignment in the Markdown still applies unless a
+`CellStyle` overrides it.
+
+```rust
+use textris_pdf::{
+    build::Textris,
+    markdown::ParseOptions,
+    theme::{Rule, TableFormat, Theme},
+};
+
+let source = "# Inspection
+
+| Location | Checked |
+| --- | :---: |
+| Entrance | [x] |
+| Exit | [ ] |
+
+---
+
+## Comments
+
+Record any **outstanding** issues.
+";
+
+let mut theme = Theme::default();
+let mut grid = TableFormat::default();
+grid.header.bold = true;
+grid.header.italic = Some(false);
+grid.header.borders.bottom = Some(Rule::solid(1.0, theme.palette.text));
+grid.body.min_height = Some(22.0);
+theme.table.format = Some(Box::new(grid));
+theme.page.chrome_line_height = Some(12.0);
+theme.spacing.prose_width = 0.8;
+
+let mut form = Textris::with_theme(theme);
+form.header_left("Site inspection\nField team");
+form.push_markdown(source, &ParseOptions {
+    thematic_page_breaks: true,
+    ..Default::default()
+})?;
+form.render_to_file("inspection.pdf", &fonts)?;
+```
+
+- A standalone `---` between blocks becomes a page break when enabled.
+  The default parser still rejects thematic breaks. A cell containing only
+  `[ ]`, `[x]` or `[X]` draws a checkbox. Escape the opening bracket for literal text.
+- `Theme::headings` controls weight, width and a left rule per level.
+  `trim_leading` measures from the first line's cap top to the last baseline.
+  Set the block gaps to leave room for descenders.
+- `TableFormat` separates header and body settings. Its `cells` vectors apply
+  by column, starting at index zero. With `fixed_layout`, a long word wraps
+  without widening a fractional column at the expense of a fixed field.
+- `chrome_line_height` enables explicit newlines in running headers and footers
+  (`<br>` in front matter). Headers grow down and footers grow up. Reserve
+  enough room using the page margins and offsets.
+
+For layouts that depend on the document structure, use `Textris::build()`
+and style the resulting `Document::blocks` before calling `layout::layout`
+and `render::render`. Rust can group existing blocks into equal-width
+`Block::Columns`, insert a `Block::Rule`, use `Block::Display` for a subtitle,
+or put `Block::VerticalFill` before a bottom-aligned total. Columns that
+exceed one page stack at full width. Markdown and DOCX exports preserve
+the column content in reading order and omit print-only rules and fill.
 
 ## Extending
 

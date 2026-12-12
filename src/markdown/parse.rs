@@ -67,6 +67,7 @@
 //! | `- item` | [`Block::BulletList`] |
 //! | `- [ ]` / `- [x]` | [`Block::TaskList`] |
 //! | `1. item` / `a. item` | [`Block::OrderedList`] (`Decimal` / `LowerAlpha`; a lettered marker is one letter) |
+//! | standalone `---` | page break when [`ParseOptions::thematic_page_breaks`] is enabled |
 //! | `@pagebreak` | [`Block::PageBreak`] |
 //! | `@spacer(20)`, `@spacer(1.5em)` | [`Block::Spacer`] (points; `em` converts via [`em`]) |
 //!
@@ -74,7 +75,8 @@
 //! header row and defaults to [`TableStyle::data`]; per-column alignment comes
 //! from the delimiter row. A table written as rows only (no header, no
 //! delimiter row) defaults to [`TableStyle::label`]. A cell consisting solely
-//! of underscores is a [`Cell::FillIn`]; an empty cell is [`Cell::Blank`].
+//! of underscores is a [`Cell::FillIn`]. An empty cell is [`Cell::Blank`].
+//! A cell containing only `[ ]`, `[x]` or `[X]` is a [`Cell::Checkbox`].
 //!
 //! ## Attribute lines
 //!
@@ -129,7 +131,7 @@
 //! | `\` + any ASCII punctuation | that literal character |
 //!
 //! Not supported, and a parse error where detectable: links, images, HTML
-//! other than `<br>` and comments, fenced code blocks, thematic breaks and
+//! other than `<br>` and comments, fenced code blocks, other thematic breaks and
 //! setext headings, strikethrough, footnotes, nested lists. Emphasis supports the
 //! exporter's canonical forms (markers hugging non-space text) and errors on
 //! anything unterminated. Stray text that merely *looks* like syntax (a
@@ -171,6 +173,9 @@ use crate::{
 /// [`Textris::push_markdown`](crate::build::Textris::push_markdown).
 #[derive(Debug, Clone)]
 pub struct ParseOptions {
+    /// Interpret standalone Markdown thematic breaks (`---`) as page breaks.
+    /// Off by default so an accidental underline is still diagnosed.
+    pub thematic_page_breaks: bool,
     /// Heading levels that get `numbered: true` (e.g. `vec![3]` to number the
     /// `###` sections). An explicit `{ numbered = … }` attribute overrides
     /// this per heading. Empty by default.
@@ -185,6 +190,7 @@ pub struct ParseOptions {
 impl Default for ParseOptions {
     fn default() -> Self {
         Self {
+            thematic_page_breaks: false,
             numbered_heading_levels: Vec::new(),
             fill_in_char_width: em(0.5),
         }
@@ -737,7 +743,11 @@ impl Parser<'_> {
             }
             Kind::Text => {
                 no_attrs(attrs, "a paragraph")?;
-                self.paragraph(lines, i)
+                if self.options.thematic_page_breaks && line.text.trim() == "---" {
+                    Ok((Block::PageBreak, i + 1))
+                } else {
+                    self.paragraph(lines, i)
+                }
             }
             Kind::Blank | Kind::Attribute => unreachable!("handled by blocks()"),
         }
@@ -1074,6 +1084,9 @@ impl Parser<'_> {
         if raw.is_empty() {
             return Ok(Cell::Blank);
         }
+        if matches!(raw, "[ ]" | "[x]" | "[X]") {
+            return Ok(Cell::Checkbox(raw != "[ ]"));
+        }
         if raw.chars().all(|c| c == '_') {
             return Ok(Cell::FillIn);
         }
@@ -1344,7 +1357,10 @@ impl Parser<'_> {
                     if tag.starts_with("<br>") || tag.starts_with("<br/>") {
                         // A hard break. Whitespace around it is invisible, as
                         // around any line end.
-                        buf.truncate(buf.trim_end().len());
+                        buf.truncate(
+                            buf.trim_end_matches(|c: char| c != '\n' && c.is_whitespace())
+                                .len(),
+                        );
                         buf.push('\n');
                         i += if tag.starts_with("<br>") { 4 } else { 5 };
                         while chars.get(i).is_some_and(|c| c.is_whitespace()) {
@@ -1899,6 +1915,28 @@ mod tests {
     }
 
     // --- Tables -------------------------------------------------------------
+
+    #[test]
+    fn semantic_form_markers_do_not_conflict_with_tables_or_literals() {
+        let options = ParseOptions {
+            thematic_page_breaks: true,
+            ..Default::default()
+        };
+        let mut doc = Textris::new();
+        doc.push_markdown("First<br><br>line\n\n---\n\n| Mark | Literal |\n| --- | --- |\n| [X] | \\[x] |\n| [ ] | |",&options).unwrap();
+        let blocks = &doc.document().blocks;
+        assert_eq!(plain_text(paragraph_runs(&blocks[0])), "First\n\nline");
+        assert!(matches!(blocks[1], Block::PageBreak));
+        let exported = doc.to_markdown();
+        let parsed = parse(&exported);
+        for t in [table(&blocks[2]), table(parsed.last().unwrap())] {
+            assert!(matches!(t.rows[0][0], Cell::Checkbox(true)));
+            assert_eq!(plain_text(t.rows[0][1].inlines()), "[x]");
+            assert!(matches!(t.rows[1][0], Cell::Checkbox(false)));
+        }
+        assert!(parse_markdown("---", &Default::default()).is_err());
+        assert!(parse_markdown("Underlined\n---", &options).is_err());
+    }
 
     #[test]
     fn header_table_defaults_to_data_style_with_alignment() {

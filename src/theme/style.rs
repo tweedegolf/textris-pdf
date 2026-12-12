@@ -89,6 +89,8 @@ impl ColumnWidths {
 /// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableStyle {
+    /// Optional per-row and per-column PDF styling.
+    pub format: Option<Box<TableFormat>>,
     /// Treat the first row as a header, rendered in the header style. A header
     /// row is still omitted when its cells are all blank.
     pub header: bool,
@@ -141,6 +143,7 @@ impl TableStyle {
     /// columns.
     pub fn data() -> Self {
         Self {
+            format: None,
             header: true,
             header_italic: true,
             striped: true,
@@ -159,6 +162,7 @@ impl TableStyle {
     /// a blank line to fill in.
     pub fn label() -> Self {
         Self {
+            format: None,
             header: false,
             header_italic: false,
             striped: false,
@@ -226,4 +230,76 @@ impl Default for BoxStyle {
     fn default() -> Self {
         Self::callout()
     }
+}
+
+/// A decorative rule. Dotted rules use a dash and gap proportional to the stroke.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rule {
+    pub width: f32,
+    pub color: rgb::Color,
+    pub dotted: bool,
+}
+
+impl Rule {
+    pub fn solid(width: f32, color: rgb::Color) -> Self {
+        Self {
+            width,
+            color,
+            dotted: false,
+        }
+    }
+}
+
+/// Borders are painted inside the layout pass as artifacts. For a shared
+/// edge, specify a border on only one of the neighbouring cells.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Borders {
+    pub top: Option<Rule>,
+    pub bottom: Option<Rule>,
+    pub left: Option<Rule>,
+    pub right: Option<Rule>,
+}
+
+/// PDF presentation of a column, independent of its textual content.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CellStyle {
+    pub background: Option<rgb::Color>,
+    pub color: Option<rgb::Color>,
+    pub borders: Borders,
+    pub align: Option<Align>,
+    pub font_size: Option<f32>,
+    pub inset_x: Option<f32>,
+    /// Split a blank field into equally spaced writing boxes.
+    pub subdivisions: Option<(u8, Rule)>,
+    /// A horizontal rule through the center, for blank cells beside a label.
+    pub center_rule: Option<Rule>,
+}
+
+/// Row-wide defaults plus optional individual column treatments.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RowFormat {
+    pub font_size: Option<f32>,
+    pub bold: bool,
+    /// Override the table's default header/body slant.
+    pub italic: Option<bool>,
+    pub valign: Option<VerticalAlign>,
+    pub min_height: Option<f32>,
+    pub inset_y: Option<f32>,
+    pub borders: Borders,
+    pub separators: Option<Rule>,
+    pub cells: Vec<CellStyle>,
+}
+
+/// Optional presentation for forms and ruled tables.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TableFormat {
+    /// Keep explicitly sized and fractional columns independent of cell
+    /// content. Long words wrap within their share. Auto columns still
+    /// measure their content.
+    pub fixed_layout: bool,
+    pub header: RowFormat,
+    pub body: RowFormat,
+    pub inset_x: Option<f32>,
+    /// Stripe the second, fourth, ... body rows instead of the first, third, ...
+    pub stripe_even: bool,
 }

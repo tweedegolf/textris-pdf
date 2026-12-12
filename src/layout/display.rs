@@ -80,8 +80,7 @@ pub struct Page {
 /// A drawing primitive positioned in page space.
 ///
 /// A [`Text`](Element::Text) run belongs to the logical structure (its
-/// [`Tagging`] says which node); rectangles and strokes are always decorative
-/// and are emitted as artifacts, excluded from the structure tree.
+/// [`Tagging`] says which node). Rectangles and unlabeled strokes are artifacts.
 #[derive(Debug, Clone)]
 pub enum Element {
     /// A run of shaped glyphs drawn from `(x, baseline)`.
@@ -100,6 +99,9 @@ pub enum Element {
         width: f32,
         color: rgb::Color,
         closed: bool,
+        dotted: bool,
+        /// Replacement text for a symbol that carries content, e.g. a checked cell.
+        actual_text: Option<(NodeId, &'static str)>,
     },
 }
 

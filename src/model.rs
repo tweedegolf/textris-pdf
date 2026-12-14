@@ -422,7 +422,7 @@ impl Cell {
     /// or whitespace. A fill-in cell draws its line, so it is not blank.
     pub fn is_blank(&self) -> bool {
         match self {
-            Self::Text(inlines) => plain_text(inlines).trim().is_empty(),
+            Self::Text(inlines) => inlines.iter().all(|run| run.text.trim().is_empty()),
             Self::FillIn | Self::Checkbox(_) => false,
             Self::Blank | Self::Spacer(_) => true,
         }

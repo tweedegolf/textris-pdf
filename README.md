@@ -90,7 +90,17 @@ build / (markdown -> parse) -> model -> layout -> render -> PDF
 | [`render`](src/render.rs) | Paint the primitives into a tagged PDF with krilla; add the running header and footer, structure tree, metadata and outline |
 | [`theme`](src/theme/) | Configurable design tokens (`Theme`): font sizes, colors, spacing, table/checkbox metrics, and per-table `TableStyle`s |
 
-Two design choices worth knowing:
+[Measurement](src/layout/measure.rs) produces wrapped lines, heights and
+legal starting positions for pagination and painting. The engine retains
+one block or the group needed for section placement or vertical fill.
+Columns that stack at a different width are measured again.
+[Table layout](src/layout/table.rs) coordinates
+[column sizing](src/layout/table/columns.rs),
+[row splitting](src/layout/table/fragment.rs) and
+[painting](src/layout/table/paint.rs). Continuation pages reuse the
+measured header.
+
+### Other design choices
 
 - **Shaping is done with `harfrust`, not krilla.** krilla can draw glyphs but
   keeps its font metrics private, so line breaking and column sizing need their
@@ -293,6 +303,13 @@ Variation coordinates are applied both when embedding the font (krilla's
 `Font::new_variable`) and before every shaping pass (`harfrust`), so measurement
 and drawing always agree on the exact instance.
 
+Use `Fonts::with_fallback` for symbols or scripts outside the primary fonts.
+If no face covers a character, the PDF renderer tries `�`, `□`, then `?` in
+the original face. The printed mark keeps the original character available
+for text extraction. Private-use symbols retain their glyph when available
+and extract as a code such as `U+E000`. A font without a suitable mark can
+still cause a validation error.
+
 Three constructors, from most to least convenient:
 
 ```rust
@@ -460,6 +477,50 @@ and `render::render`. Rust can group existing blocks into equal-width
 or put `Block::VerticalFill` before a bottom-aligned total. Columns that
 exceed one page stack at full width. Markdown and DOCX exports preserve
 the column content in reading order and omit print-only rules and fill.
+
+## Limits and diagnostics
+
+`Textris::render`, `Bundle::render` and `Textris::to_docx` use the default
+[limits](src/limits.rs) and return bytes. To inspect adjustments or choose
+limits for a particular export, use the corresponding `_with_limits` method.
+
+```rust
+use textris_pdf::{Limits, Warning};
+
+let limits = Limits { max_pages: 200, ..Limits::default() };
+let output = doc.render_with_limits(&fonts, &limits)?;
+if output.warnings.contains(&Warning::GlyphSubstituted) {
+    eprintln!("Some characters needed a replacement glyph.");
+}
+std::fs::write("out.pdf", output.bytes)?;
+```
+
+Each warning appears once per output. The live editor shows warnings below
+the source and keeps the preview available. PDF warnings cover glyph substitution,
+private-use mappings, removed characters, constrained widths and writing
+space, stacked columns and headers that could not repeat. A row minimum
+above `max_spacer_pages` (100 by default) falls back to one page of writing
+space. Setting it to zero disables optional row minima. Text still flows
+across pages. Word export caps inline fields at `max_fill_chars` (4,096
+underscores) and all generated inline underscores at `max_text_bytes`.
+It preserves eight levels of box styling and keeps deeper content in
+reading order. Both adjustments produce warnings.
+
+Hard limits stop the operation without returning a partial document.
+PDF builders return `RenderError::Limit`. DOCX returns an `io::Error`
+containing the `LimitError`. The defaults allow 8 MiB of static text,
+32 nested boxes or columns (configurable up to 64), 500,000 model items
+and up to 500,000 block measurements. Ragged tables count every cell in
+the rectangular grid. PDF generation also allows 10,000 pages and
+1,000,000 drawing elements. A bundle shares these budgets across its parts.
+These counts bound specific operations. They do not cap total memory or
+the work performed by caller-provided page counter functions.
+
+`ParseOptions::limits` applies source byte and blockquote depth limits to
+each Markdown parse. Set it separately when customizing both parsing and
+export. For manual pipelines, use `layout::layout_with_limits` and
+`render::render_with_diagnostics`. The infallible `layout::layout` is for
+trusted models and skips the hard limits.
 
 ## Extending
 

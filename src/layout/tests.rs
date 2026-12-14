@@ -1,4 +1,5 @@
 use super::*;
+use crate::theme::Align;
 use crate::{
     build::{Textris, cell},
     fonts::test_fonts,
@@ -223,7 +224,7 @@ fn column_widths_follow_content_not_an_equal_split() {
     );
 
     // And "common name" must be wide enough to hold its long word without breaking.
-    let (min_content_width, _) = engine.column_metrics(t, 1);
+    let (min_content_width, _) = engine.column_metrics(t, 1, t.has_header());
     assert!(
         widths[1] >= min_content_width + 2.0 * theme.table.inset_x,
         "common name should fit its widest word on one line"
@@ -429,7 +430,7 @@ fn auto_columns_keep_their_minimum_width_when_a_cell_overflows() {
 
         // Auto columns must stay wide enough to hold their widest word
         for col in [0, 2] {
-            let (min_content_width, _) = engine.column_metrics(t, col);
+            let (min_content_width, _) = engine.column_metrics(t, col, t.has_header());
             assert!(
                 widths[col] >= min_content_width + 2.0 * theme.table.inset_x - 0.01,
                 "{word:?}: column {col} ({}) should fit its own widest word (min {})",
@@ -453,6 +454,10 @@ fn cap_widest_to_fit_caps_only_the_widest_columns() {
     let mut widths = [10.0, 200.0, 300.0];
     cap_widest_to_fit(&mut widths, 250.0);
     assert_eq!(widths, [10.0, 120.0, 120.0]);
+
+    let mut widths = [f32::MAX, 10., f32::MAX];
+    cap_widest_to_fit(&mut widths, 250.);
+    assert_eq!(widths, [120., 10., 120.]);
 
     // Widths that already fit are left alone.
     let mut widths = [10.0, 20.0];
@@ -536,14 +541,14 @@ fn oversized_word_squeezes_only_its_own_column() {
         );
 
         for (c, &width) in widths.iter().enumerate().take(4) {
-            let (min, _) = engine.column_metrics(&t, c);
+            let (min, _) = engine.column_metrics(&t, c, t.has_header());
             assert!(
                 width >= min + pad - FIT_EPSILON,
                 "{style:?}: column {c} ({width}) squeezed below its widest word ({})",
                 min + pad
             );
         }
-        let (min, _) = engine.column_metrics(&t, 4);
+        let (min, _) = engine.column_metrics(&t, 4, t.has_header());
         assert!(
             widths[4] < min + pad,
             "{style:?}: the oversized column must give"
@@ -1026,15 +1031,17 @@ fn a_list_marker_the_font_lacks_is_drawn_from_a_fallback_face() {
     let fonts = test_fonts();
     let theme = Theme::default();
     let mut engine = Engine::new(&fonts, &theme);
-    engine.draw_text(
-        Style::Regular,
-        "→1",
-        10.0,
-        20.0,
-        9.0,
-        theme.palette.text,
-        Tagging::Artifact,
-    );
+    engine
+        .draw_text(
+            Style::Regular,
+            "→1",
+            10.0,
+            20.0,
+            9.0,
+            theme.palette.text,
+            Tagging::Artifact,
+        )
+        .unwrap();
     let styles: Vec<Style> = texts(engine.pages.last().unwrap())
         .iter()
         .map(|t| t.style)
@@ -1132,7 +1139,7 @@ fn glued_runs_count_as_one_word_for_a_column_minimum() {
         panic!("a table");
     };
     let size = theme.font_size.body;
-    let (min, _) = engine.column_metrics(table, 0);
+    let (min, _) = engine.column_metrics(table, 0, table.has_header());
     let glued = fonts.measure(Style::Bold, "Name", size) + fonts.measure(Style::Regular, ":", size);
     assert!((min - glued).abs() < 0.01, "min {min}, expected {glued}");
 }
@@ -1190,7 +1197,7 @@ fn a_break_opportunity_shrinks_a_column_minimum() {
     let Some(Block::Table(table)) = document.blocks.first() else {
         panic!("a table");
     };
-    let (min, _) = engine.column_metrics(table, 0);
+    let (min, _) = engine.column_metrics(table, 0, table.has_header());
     let widest = fonts.measure(Style::Regular, "extraordinarily-", theme.font_size.body);
     assert!((min - widest).abs() < 0.01, "min {min}, expected {widest}");
 }
@@ -2630,6 +2637,7 @@ fn oversized_columns_flow_in_order_without_overprinting() {
     });
     let fonts = test_fonts();
     let pages = layout(&doc, &fonts);
+    assert!(pages.warnings.contains(&Warning::ColumnsStacked));
     assert!(pages.len() > 1);
     let mut count = 0;
     for page in pages.iter() {
@@ -2736,10 +2744,10 @@ fn fixed_layout_wraps_long_words_without_moving_writing_fields() {
         headers: vec![cell("Name"), cell("Count")],
         rows: vec![vec![cell("A"), cell("")]],
     };
-    let before = engine.table_height(&table, 180.);
+    let before = engine.measure_table(&table, 180.).height;
     table.rows[0][0] = cell("AnExtremelyLongUnbrokenNameThatWouldChangeTheColumnWidths");
     assert_eq!(engine.column_widths(&table, 2, 180.), [120., 60.]);
-    assert!(engine.table_height(&table, 180.) > before);
+    assert!(engine.measure_table(&table, 180.).height > before);
 }
 
 #[test]
@@ -2756,7 +2764,12 @@ fn display_typography_is_independent_of_outline_level() {
             content: vec![Inline::new("Callout")],
             style: TextStyle::Heading(3),
         },
-        Block::Spacer(doc.theme.page.content_bottom() - doc.theme.page.content_top()),
+        // The title fits alone, but it should stay with its paragraph.
+        Block::Spacer(
+            doc.theme.page.content_bottom()
+                - doc.theme.page.content_top()
+                - (doc.theme.font_size.h3 + 25.) * doc.theme.spacing.line_height,
+        ),
         Block::Display {
             level: Some(1),
             content: vec![Inline::new("Title")],
@@ -2766,9 +2779,11 @@ fn display_typography_is_independent_of_outline_level() {
                 align: Align::Center,
             },
         },
+        Block::Paragraph(vec![Inline::new("Body")]),
     ];
     let fonts = test_fonts();
     let pages = layout(&doc, &fonts);
+    assert_eq!(pages.block_pages, [0, 0, 1, 1]);
     assert_eq!(pages.outline.len(), 1);
     let entry = &pages.outline[0];
     assert_eq!(
@@ -2786,4 +2801,225 @@ fn display_typography_is_independent_of_outline_level() {
     assert!(pages[0].elements.iter().any(
         |e| matches!(e,Element::Stroke{points,..} if points[0].0==doc.theme.page.content_left()-4.)
     ));
+}
+
+#[test]
+fn a_header_that_leaves_no_room_for_body_text_does_not_repeat() {
+    use crate::theme::TableFormat;
+    let fonts = test_fonts();
+    let mut doc = Textris::new();
+    let theme = doc.theme_mut();
+    theme.page.height = 2. * theme.page.margin_y + 80.;
+    let bottom = theme.page.content_bottom();
+    let mut format = TableFormat::default();
+    format.header.min_height = Some(68.);
+    theme.table.format = Some(Box::new(format));
+    doc.table(["Header"], [["First"], ["Last"]]);
+    let doc = doc.build();
+    let pages = layout(&doc, &fonts);
+    assert!(pages.warnings.contains(&Warning::HeaderNotRepeated));
+    assert_eq!(pages.len(), 2);
+    assert_eq!(
+        texts(&pages[1])
+            .iter()
+            .map(|t| t.text.as_str())
+            .collect::<Vec<_>>(),
+        ["First", "Last"]
+    );
+    assert!(
+        pages
+            .iter()
+            .flat_map(texts)
+            .all(|t| t.baseline <= bottom + FIT_EPSILON)
+    );
+    crate::render::render(&pages, &doc, &fonts).unwrap();
+}
+
+#[test]
+fn split_cells_keep_their_own_line_spacing_and_trim_leading() {
+    use crate::theme::{CellStyle, TableFormat};
+    let fonts = test_fonts();
+    let mut doc = Textris::new();
+    let theme = doc.theme_mut();
+    theme.spacing.trim_leading = true;
+    let size = theme.font_size.body;
+    let advance = size * theme.spacing.line_height;
+    let height = fonts.cap_height(Style::Regular, size) + 4. * advance;
+    theme.page.height = 2. * theme.page.margin_y + height + 2. * theme.table.inset_y;
+    let mut format = TableFormat::default();
+    format.body.cells.push(CellStyle {
+        font_size: Some(2. * size),
+        ..Default::default()
+    });
+    theme.table.format = Some(Box::new(format));
+    doc.label_table([["Title", "1\n2\n3\n4\n5\n6\n7\n8\n9\n10"]]);
+    let pages = layout(&doc.build(), &fonts);
+    assert_eq!(pages.len(), 2);
+    assert_eq!(texts(&pages[0]).len(), 6);
+    assert_eq!(texts(&pages[1]).len(), 5);
+    for page in pages.iter() {
+        let lines = texts(page);
+        assert!((lines[2].baseline - lines[1].baseline - advance).abs() < FIT_EPSILON);
+    }
+}
+
+#[test]
+fn ignored_breaks_and_fill_do_not_change_column_height() {
+    use crate::model::Inline;
+    let p = |s| Block::Paragraph(vec![Inline::new(s)]);
+    let fonts = test_fonts();
+    let mut doc = Document::default();
+    doc.blocks.push(Block::Columns {
+        columns: vec![vec![
+            Block::PageBreak,
+            p("First"),
+            Block::VerticalFill,
+            Block::PageBreak,
+            p("Second"),
+        ]],
+        gap: 0.,
+    });
+    doc.blocks.push(p("Third"));
+    let pages = layout(&doc, &fonts);
+    let lines = texts(&pages[0]);
+    assert!(
+        ((lines[2].baseline - lines[1].baseline) - (lines[1].baseline - lines[0].baseline)).abs()
+            < FIT_EPSILON
+    );
+}
+
+#[test]
+fn extreme_row_minimum_preserves_text_without_unbounded_spacer_pages() {
+    let fonts = test_fonts();
+    let mut doc = Textris::new();
+    doc.label_table_with(|t| {
+        t.spacer("Notes", f32::MAX);
+    });
+    doc.paragraph("After");
+    let doc = doc.build();
+    let pages = layout(&doc, &fonts);
+    assert!(pages.warnings.contains(&Warning::RowHeightConstrained));
+    assert_eq!(pages.len(), 2);
+    assert_eq!(texts(&pages[0])[0].text, "Notes");
+    assert_eq!(texts(&pages[1])[0].text, "After");
+    crate::render::render(&pages, &doc, &fonts).unwrap();
+}
+
+#[test]
+fn large_checkboxes_stay_inside_wrapped_task_items() {
+    let fonts = test_fonts();
+    for trim in [false, true] {
+        let mut doc = Textris::new();
+        doc.theme_mut().spacing.trim_leading = trim;
+        doc.theme_mut().checkbox.unchecked_size = Some(30.);
+        doc.task_list([(false, "First\nline"), (true, "Next")]);
+        let doc = doc.build();
+        let pages = layout(&doc, &fonts);
+        let Element::Stroke { points, .. } = &pages[0].elements[0] else {
+            panic!("missing marker")
+        };
+        assert!(points[0].1 >= doc.theme.page.content_top() - FIT_EPSILON);
+        let labels = texts(&pages[0]);
+        assert_eq!(labels[0].x, labels[2].x);
+        assert!(labels[2].baseline > points[2].1);
+    }
+}
+
+#[test]
+fn disabling_writing_space_preserves_checkbox_height() {
+    use crate::model::{Cell, Table};
+    let fonts = test_fonts();
+    let mut doc = Document::default();
+    doc.theme.table.inset_y = 0.;
+    doc.blocks.push(Block::Table(Table {
+        headers: vec![],
+        rows: vec![vec![Cell::Checkbox(true), Cell::Spacer(1000.)]],
+        style: TableStyle::data(),
+    }));
+    let limits = Limits {
+        max_spacer_pages: 0,
+        ..Limits::default()
+    };
+    let pages = layout_with_limits(&doc, &fonts, &limits).unwrap();
+    assert_eq!(pages.len(), 1);
+    assert!(pages.warnings.contains(&Warning::RowHeightConstrained));
+    assert!(
+        pages[0]
+            .elements
+            .iter()
+            .any(|e| matches!(e, Element::Rect {w,h,..} if *w == *h && *w > 0.))
+    );
+}
+
+#[test]
+fn extreme_absolute_widths_scale_without_overflow() {
+    let fonts = test_fonts();
+    let mut doc = Textris::new();
+    doc.table_styled(
+        &TableStyle {
+            columns: ColumnWidths::Custom(vec![ColumnWidth::Absolute(f32::MAX); 2]),
+            ..TableStyle::data()
+        },
+        ["Left", "Right"],
+        [["A", "B"]],
+    );
+    let doc = doc.build();
+    let pages = layout_with_limits(&doc, &fonts, &Limits::default()).unwrap();
+    assert!(pages.warnings.contains(&Warning::WidthConstrained));
+    let runs = texts(&pages[0]);
+    assert_eq!(runs.len(), 4);
+    assert!(runs[1].x > runs[0].x && runs[1].x < doc.theme.page.content_right());
+    crate::render::render(&pages, &doc, &fonts).unwrap();
+}
+
+#[test]
+fn extreme_writing_fields_fit_their_lines_and_keep_the_text() {
+    let fonts = test_fonts();
+    let mut doc = Textris::new();
+    doc.header_right(crate::build::text("Signature").fill_in(f32::INFINITY));
+    doc.table(
+        ["First", "Second"],
+        [[
+            crate::build::text("A").fill_in(f32::MAX),
+            crate::build::text("B").fill_in(f32::MAX),
+        ]],
+    );
+    let doc = doc.build();
+    let pages = layout_with_limits(&doc, &fonts, &Limits::default()).unwrap();
+    assert!(pages.warnings.contains(&Warning::FillInConstrained));
+    assert_eq!(
+        texts(&pages[0])
+            .iter()
+            .map(|t| t.text.as_str())
+            .collect::<Vec<_>>(),
+        ["First", "Second", "A", "B"]
+    );
+    for element in &pages[0].elements {
+        if let Element::Stroke { points, .. } = element {
+            assert!(
+                points
+                    .iter()
+                    .all(|(x, _)| *x <= doc.theme.page.content_right() + FIT_EPSILON)
+            );
+        }
+    }
+    crate::render::render(&pages, &doc, &fonts).unwrap();
+}
+
+#[test]
+fn discarded_column_measurements_do_not_report_warnings() {
+    use crate::model::Inline;
+    let fonts = test_fonts();
+    let mut doc = Document::default();
+    doc.theme.spacing.prose_width = 0.5;
+    let narrow = 1.5;
+    doc.blocks.push(Block::Columns {
+        columns: vec![
+            vec![Block::Paragraph(vec![Inline::new("x".repeat(200))])],
+            vec![],
+        ],
+        gap: doc.theme.page.content_width() - 2. * narrow,
+    });
+    let pages = layout_with_limits(&doc, &fonts, &Limits::default()).unwrap();
+    assert_eq!(pages.warnings, BTreeSet::from([Warning::ColumnsStacked]));
 }

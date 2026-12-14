@@ -13,7 +13,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     fonts::Style,
-    layout::{Element, Engine, FIT_EPSILON, Tagging, TextElement},
+    layout::{Element, Engine, FIT_EPSILON, LayoutResult, Tagging, TextElement},
     model::Inline,
     theme::Align,
 };
@@ -29,7 +29,7 @@ pub(super) enum WordKind {
     /// A glyph-less inline fill-in line of `width` points, participating in
     /// line breaking as an atomic word but drawn as a baseline stroke by
     /// [`Engine::draw_line`].
-    FillIn,
+    FillIn { constrained: bool },
 }
 
 /// A shaped word plus its measured width, the atomic unit of line breaking.
@@ -89,6 +89,11 @@ pub(crate) fn collapses(c: char) -> bool {
     matches!(c, ' ' | '\t'..='\r' | '\u{85}' | '\u{2028}' | '\u{2029}')
 }
 
+/// These code points cannot appear in PDF/A Unicode mappings.
+pub(crate) fn invalid_pdf_char(c: char) -> bool {
+    matches!(c, '\0' | '\u{feff}' | '\u{fffe}')
+}
+
 /// How many lines of a paragraph of `count` lines must share a page with
 /// line `index`, counting itself, for a page break before it to leave no
 /// orphan (a first line alone at the bottom of a page) or widow (a last line
@@ -143,52 +148,21 @@ impl Engine<'_> {
         }
     }
 
-    /// The height a paragraph of inlines would occupy at the given width.
-    pub(super) fn paragraph_height(
-        &self,
-        inlines: &[Inline],
-        size: f32,
-        bold: bool,
-        italic: bool,
-        width: f32,
-    ) -> f32 {
-        let lines = self.paragraph_lines(inlines, size, bold, italic, width);
-        self.text_height(lines, size)
-    }
-
-    /// The number of lines a paragraph of inlines wraps to at the given width.
-    pub(super) fn paragraph_lines(
-        &self,
-        inlines: &[Inline],
-        size: f32,
-        bold: bool,
-        italic: bool,
-        width: f32,
-    ) -> usize {
-        let words = self.tokenize(inlines, bold, italic, size);
-        self.wrap(words, width, size).len()
-    }
-
-    /// Lay out flowing text across the full content width, breaking pages as
-    /// needed, without leaving a widow or orphan (see [`kept_lines`]).
-    /// Return the page and top of the first line for bookmarks and rules.
+    /// Draw measured lines, returning the first line's position for bookmarks.
     pub(super) fn layout_paragraph(
         &mut self,
-        inlines: &[Inline],
+        lines: &[Vec<Word>],
         size: f32,
-        bold: bool,
         align: Align,
         color: rgb::Color,
-    ) -> (usize, f32) {
-        let words = self.tokenize(inlines, bold, false, size);
-        let lines = self.wrap(words, self.width(), size);
-        self.ensure(self.text_height(kept_lines(0, lines.len()), size));
+    ) -> LayoutResult<(usize, f32)> {
+        self.ensure(self.text_height(kept_lines(0, lines.len()), size))?;
         let start = (self.pages.len() - 1, self.y);
         let line_h = size * self.theme.spacing.line_height;
         let content_left = self.left;
         for (index, line) in lines.iter().enumerate() {
             if index > 0 {
-                self.ensure(self.text_height(kept_lines(index, lines.len()), size));
+                self.ensure(self.text_height(kept_lines(index, lines.len()), size))?;
             }
             let top = self.y;
             let x = match align {
@@ -196,14 +170,14 @@ impl Engine<'_> {
                 Align::Center => content_left + (self.width() - self.line_width(line, size)) / 2.0,
                 Align::Right => self.right - self.line_width(line, size),
             };
-            self.draw_line(line, x, top, size, color);
+            self.draw_line(line, x, top, size, color)?;
             self.y += if index + 1 == lines.len() {
                 self.text_height(1, size)
             } else {
                 line_h
             };
         }
-        start
+        Ok(start)
     }
 
     /// Draw `text` on one line from `x`, in `style` where its face has the
@@ -218,7 +192,7 @@ impl Engine<'_> {
         size: f32,
         color: rgb::Color,
         tag: Tagging,
-    ) {
+    ) -> LayoutResult {
         for (style, range) in self.fonts.split(style, text) {
             let text = &text[range];
             let shaped = self.fonts.shape(style, text);
@@ -232,9 +206,10 @@ impl Engine<'_> {
                 glyphs: shaped.glyphs,
                 text: text.to_string(),
                 tag,
-            }));
+            }))?;
             x += width;
         }
+        Ok(())
     }
 
     /// The width of the space drawn before `word` when it does not start a
@@ -283,7 +258,7 @@ impl Engine<'_> {
         top: f32,
         size: f32,
         color: rgb::Color,
-    ) {
+    ) -> LayoutResult {
         let baseline = top + self.baseline_offset(size);
         let mut x = x_left;
         for (i, run) in runs(line).enumerate() {
@@ -292,7 +267,10 @@ impl Engine<'_> {
             }
             let run_color = run[0].color.unwrap_or(color);
             // A fill-in line draws a baseline stroke rather than glyphs.
-            if run[0].kind == WordKind::FillIn {
+            if let WordKind::FillIn { constrained } = run[0].kind {
+                if constrained {
+                    self.warnings.insert(crate::Warning::FillInConstrained);
+                }
                 let width = run[0].width;
                 self.push(Element::Stroke {
                     actual_text: None,
@@ -301,7 +279,7 @@ impl Engine<'_> {
                     width: 0.7,
                     color: run_color,
                     closed: false,
-                });
+                })?;
                 x += width;
                 continue;
             }
@@ -315,9 +293,10 @@ impl Engine<'_> {
                 glyphs,
                 text,
                 tag: self.current_tag,
-            }));
+            }))?;
             x += width;
         }
+        Ok(())
     }
 
     /// Join same-style words into one text + glyph sequence, with a space
@@ -379,7 +358,14 @@ impl Engine<'_> {
         for inline in inlines {
             match inline.fill_in {
                 Some(_) => text.push(FILL_IN_STAND_IN),
-                None => text.push_str(&inline.text),
+                None => text.extend(inline.text.chars().filter(|&c| {
+                    if invalid_pdf_char(c) {
+                        self.removed_char.set(true);
+                        false
+                    } else {
+                        true
+                    }
+                })),
             }
             run_ends.push(text.len());
         }
@@ -406,7 +392,10 @@ impl Engine<'_> {
                 let color = inline.color.map(|c| c.resolve(&self.theme.palette));
                 if let Some(length) = inline.fill_in {
                     // An atomic blank, not text to be tokenized.
-                    add(Word::marker(WordKind::FillIn, color, length), &mut space);
+                    add(
+                        Word::marker(WordKind::FillIn { constrained: false }, color, length),
+                        &mut space,
+                    );
                 } else {
                     let style = inline.resolve_style(base_bold, base_italic);
                     for (i, token) in text[start..piece_end].split(collapses).enumerate() {
@@ -446,7 +435,17 @@ impl Engine<'_> {
     pub(super) fn wrap(&self, words: Vec<Word>, max_width: f32, size: f32) -> Vec<Vec<Word>> {
         // The units a line may not break inside.
         let mut units: Vec<Vec<Word>> = Vec::new();
-        let mut words = words.into_iter().peekable();
+        let mut words = words
+            .into_iter()
+            .map(|mut word| {
+                if let WordKind::FillIn { constrained } = &mut word.kind {
+                    let width = word.width.max(0.).min(max_width.max(0.));
+                    *constrained = width != word.width;
+                    word.width = width;
+                }
+                word
+            })
+            .peekable();
         while let Some(word) = words.next() {
             let mut group = vec![word];
             if group[0].kind != WordKind::HardBreak {

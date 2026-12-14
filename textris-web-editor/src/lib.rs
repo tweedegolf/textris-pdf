@@ -12,9 +12,9 @@
 use textris_pdf::{
     build::Textris,
     fonts::{FaceSource, Fonts},
-    layout::layout,
+    layout::layout_with_limits,
     markdown::ParseOptions,
-    render::render,
+    render::render_with_diagnostics,
 };
 use wasm_bindgen::prelude::*;
 
@@ -57,6 +57,8 @@ impl TextrisError {
 #[wasm_bindgen(getter_with_clone)]
 pub struct Rendered {
     pub pdf: Vec<u8>,
+    /// Nonfatal adjustments made to render this preview.
+    pub warnings: Vec<String>,
     pub lines: Vec<u32>,
     pub pages: Vec<u32>,
     pub tops: Vec<f32>,
@@ -95,9 +97,8 @@ impl Renderer {
     /// creation date in Unix seconds, which the browser supplies from
     /// `Date.now()` because wasm has no clock of its own.
     ///
-    /// This walks the pipeline stage by stage rather than calling
-    /// `Textris::render`, because the source map needs the [`Layout`] that the
-    /// convenience method discards.
+    /// The editor uses [`Layout`](textris_pdf::layout::Layout) directly to
+    /// connect source lines to positions in the preview.
     pub fn render(
         &self,
         source: &str,
@@ -119,8 +120,9 @@ impl Renderer {
 
         let source_map = builder.source_map().to_vec();
         let document = builder.build();
-        let laid_out = layout(&document, &self.fonts);
-        let pdf = render(&laid_out, &document, &self.fonts)
+        let laid_out = layout_with_limits(&document, &self.fonts, &options.limits)
+            .map_err(|e| TextrisError::plain(e.to_string()))?;
+        let output = render_with_diagnostics(&laid_out, &document, &self.fonts)
             .map_err(|e| TextrisError::plain(e.to_string()))?;
 
         // `get` rather than indexing: an out-of-range block index would panic,
@@ -141,7 +143,8 @@ impl Renderer {
         }
 
         Ok(Rendered {
-            pdf,
+            pdf: output.bytes,
+            warnings: output.warnings.iter().map(ToString::to_string).collect(),
             lines,
             pages,
             tops,

@@ -187,3 +187,28 @@ fn pinning_the_creation_date_makes_the_output_reproducible() {
     // 2023-11-14T22:13:20Z, the pinned timestamp, as a PDF date string.
     assert!(contains(&render(), "D:20231114221320"));
 }
+
+#[test]
+fn missing_glyphs_in_forms_and_multiline_chrome_still_render() {
+    let fonts = load_fonts();
+    let mut doc = Textris::new();
+    doc.theme_mut().page.chrome_line_height = Some(12.);
+    doc.header_left("Form\n🚀");
+    doc.footer_right("日\n\nPage");
+    doc.paragraph("Icon \u{e000} and \u{100000} followed by text.");
+    doc.table(
+        ["Name", "Checked"],
+        [[
+            textris_pdf::build::cell("A日😀?🚀B\0"),
+            textris_pdf::build::checkbox(true),
+        ]],
+    );
+    use textris_pdf::{Limits, Warning};
+    let output = doc
+        .render_with_limits(&fonts, &Limits::default())
+        .expect("missing glyphs should use a visible marker");
+    assert!(contains(&output.bytes, "StructTreeRoot"));
+    assert!(output.warnings.contains(&Warning::GlyphSubstituted));
+    assert!(output.warnings.contains(&Warning::PrivateUseMapping));
+    assert!(output.warnings.contains(&Warning::InvalidCharacterRemoved));
+}

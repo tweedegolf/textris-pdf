@@ -91,16 +91,22 @@ impl Shaped {
     /// The parts of `text`, the text this was shaped from, that the face has
     /// no glyphs for: whole grapheme clusters, in order, neighbours joined.
     pub(super) fn missing(&self, text: &str) -> Vec<Range<usize>> {
-        let notdef = |glyph: &&KrillaGlyph| glyph.glyph_id().to_u32() == 0;
+        // LTR glyph ranges and graphemes are both in text order. Walk them
+        // together so a long unsupported run takes linear time per face.
+        let mut notdef = self
+            .glyphs
+            .iter()
+            .filter(|g| g.glyph_id().to_u32() == 0)
+            .peekable();
         let mut missing: Vec<Range<usize>> = Vec::new();
-        if !self.glyphs.iter().any(|glyph| notdef(&glyph)) {
+        if notdef.peek().is_none() {
             return missing;
         }
         for (start, grapheme) in text.grapheme_indices(true) {
             let end = start + grapheme.len();
-            let lacks =
-                |glyph: &KrillaGlyph| glyph.text_range.start < end && start < glyph.text_range.end;
-            if !self.glyphs.iter().filter(notdef).any(lacks) {
+            while notdef.next_if(|g| g.text_range.end <= start).is_some() {}
+            let Some(glyph) = notdef.peek() else { break };
+            if glyph.text_range.start >= end {
                 continue;
             }
             match missing.last_mut() {

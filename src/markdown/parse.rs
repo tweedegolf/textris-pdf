@@ -55,8 +55,8 @@
 //!
 //! ## Blocks
 //!
-//! Blocks are separated by blank lines. Lists do not nest; a table row is one
-//! source line.
+//! Blocks are separated by blank lines. By default, blockquotes may nest up to 32 levels.
+//! Lists do not nest. A table row occupies one source line.
 //!
 //! | Syntax | Block |
 //! | --- | --- |
@@ -173,6 +173,8 @@ use crate::{
 /// [`Textris::push_markdown`](crate::build::Textris::push_markdown).
 #[derive(Debug, Clone)]
 pub struct ParseOptions {
+    /// Source byte and blockquote depth budgets, checked during parsing.
+    pub limits: crate::Limits,
     /// Interpret standalone Markdown thematic breaks (`---`) as page breaks.
     /// Off by default so an accidental underline is still diagnosed.
     pub thematic_page_breaks: bool,
@@ -190,6 +192,7 @@ pub struct ParseOptions {
 impl Default for ParseOptions {
     fn default() -> Self {
         Self {
+            limits: crate::Limits::default(),
             thematic_page_breaks: false,
             numbered_heading_levels: Vec::new(),
             fill_in_char_width: em(0.5),
@@ -292,6 +295,10 @@ pub(crate) fn parse_document(
     options: &ParseOptions,
     palette: &Palette,
 ) -> Result<(Option<FrontMatter>, Vec<Block>, Vec<usize>)> {
+    if source.len() > options.limits.max_text_bytes {
+        return err(1, "Markdown source exceeds the configured byte limit");
+    }
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let lines: Vec<Line> = source
         .lines()
         .enumerate()
@@ -300,7 +307,11 @@ pub(crate) fn parse_document(
             text,
         })
         .collect();
-    let parser = Parser { options, palette };
+    let parser = Parser {
+        options,
+        palette,
+        quote_depth: 0,
+    };
     let (front_matter, body_start) = parser.front_matter(&lines)?;
     let (blocks, source_lines) = parser.blocks(&lines[body_start..])?.into_iter().unzip();
     Ok((front_matter, blocks, source_lines))
@@ -507,8 +518,8 @@ fn dimension(s: &str) -> Option<f32> {
     } else {
         (s, 1.0)
     };
-    let value: f32 = number.trim().parse().ok()?;
-    (value.is_finite() && value > 0.0).then_some(value * scale)
+    let value = number.trim().parse::<f32>().ok()? * scale;
+    (value.is_finite() && value > 0.0).then_some(value)
 }
 
 /// Split a line into (content, ends-with-hard-break): a hard break is two or
@@ -559,6 +570,7 @@ impl FlowText {
 }
 
 struct Parser<'a> {
+    quote_depth: usize,
     options: &'a ParseOptions,
     palette: &'a Palette,
 }
@@ -799,6 +811,18 @@ impl Parser<'_> {
     /// `> quoted lines` become a box; the stripped content is parsed
     /// recursively with the same rules (and original line numbers).
     fn quote(&self, lines: &[Line], start: usize, attrs: Option<Attrs>) -> Result<(Block, usize)> {
+        // Each layer recurses in parsing and later in layout and export.
+        let max_depth = self.options.limits.depth();
+        if self.quote_depth >= max_depth {
+            return err(
+                lines[start].number,
+                format!("blockquotes may nest at most {max_depth} levels"),
+            );
+        }
+        let nested = Parser {
+            quote_depth: self.quote_depth + 1,
+            ..*self
+        };
         let mut inner = Vec::new();
         let mut i = start;
         while i < lines.len() {
@@ -826,7 +850,7 @@ impl Parser<'_> {
                 style,
                 // Blocks nested in a box are not top-level, so their source
                 // lines go unused: the source map covers top-level blocks only.
-                content: self.blocks(&inner)?.into_iter().map(|(b, _)| b).collect(),
+                content: nested.blocks(&inner)?.into_iter().map(|(b, _)| b).collect(),
             },
             i,
         ))
@@ -1078,8 +1102,8 @@ impl Parser<'_> {
         ))
     }
 
-    /// One table cell: empty is blank, all underscores is a fill-in, anything
-    /// else is inline-parsed text.
+    /// Recognize special cells before parsing inline text so escaping the
+    /// opening bracket still produces a literal checkbox marker.
     fn cell(&self, raw: &str, line: usize) -> Result<Cell> {
         if raw.is_empty() {
             return Ok(Cell::Blank);
@@ -1914,6 +1938,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn excessive_quote_depth_and_overflowing_dimensions_are_errors() {
+        let source = format!("Intro\n\n{} deep", ">".repeat(10_000));
+        let error = parse_err(&source);
+        assert_eq!(error.line, 3);
+        assert!(error.message.contains("blockquote"));
+        assert!(
+            parse_err("{ row-height = \"1e38em\" }\n| x |")
+                .message
+                .contains("row-height")
+        );
+    }
+
     // --- Tables -------------------------------------------------------------
 
     #[test]
@@ -1923,7 +1960,8 @@ mod tests {
             ..Default::default()
         };
         let mut doc = Textris::new();
-        doc.push_markdown("First<br><br>line\n\n---\n\n| Mark | Literal |\n| --- | --- |\n| [X] | \\[x] |\n| [ ] | |",&options).unwrap();
+        let source = "\u{feff}First<br><br>line\n\n---\n\n| Mark | Literal |\n| --- | --- |\n| [X] | \\[x] |\n| [ ] | |";
+        doc.push_markdown(source, &options).unwrap();
         let blocks = &doc.document().blocks;
         assert_eq!(plain_text(paragraph_runs(&blocks[0])), "First\n\nline");
         assert!(matches!(blocks[1], Block::PageBreak));

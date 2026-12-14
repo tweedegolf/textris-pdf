@@ -35,6 +35,8 @@ pub type NodeId = usize;
 /// can treat a `Layout` as `&[Page]`.
 #[derive(Debug, Default)]
 pub struct Layout {
+    /// Adjustments made while paginating this document.
+    pub warnings: std::collections::BTreeSet<crate::Warning>,
     /// The laid-out pages, in order.
     pub pages: Vec<Page>,
     /// The logical structure tree's top-level nodes, in reading order.

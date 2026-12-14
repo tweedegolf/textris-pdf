@@ -18,7 +18,7 @@
 //! * Every drawn piece of content is wrapped in a marked-content sequence.
 //!   Real content (text) is linked to a node of the logical structure tree the
 //!   layout engine built ([`crate::layout::StructNode`]); page furniture and
-//!   decoration (header/footer, backgrounds, rules, checkboxes) is marked as an
+//!   decoration (header/footer, backgrounds, rules, task markers) is marked as an
 //!   *artifact* and kept out of the structure tree.
 //! * The structure tree - headings, paragraphs, lists (label + body), tables
 //!   (rows and header/data cells) - is emitted in reading order.
@@ -26,10 +26,9 @@
 //!   outline is built from the headings.
 //!
 //! krilla validates the document while serializing; content that cannot conform
-//! (for example a character that maps to a font's `.notdef` glyph, or a missing
-//! required attribute) surfaces as a [`RenderError`].
+//! (for example a missing required attribute) surfaces as a [`RenderError`].
 
-use std::{fmt, num::NonZeroU16};
+use std::{borrow::Cow, collections::BTreeSet, fmt, num::NonZeroU16};
 
 use krilla::{
     Document as KrillaDocument, SerializeSettings,
@@ -48,12 +47,15 @@ use krilla::{
         Artifact, ArtifactType, ContentTag, Identifier, Node, SpanTag, Tag, TagGroup, TagKind,
         TagTree,
     },
+    text::KrillaGlyph,
 };
 
 use crate::{
-    fonts::{Fonts, Shaper},
+    LimitError, Output, Warning,
+    fonts::{Fonts, Shaper, Style},
     layout::{
         Element, Layout, OutlineEntry, StructNode, StructTag, Tagging, TextElement, collapses,
+        invalid_pdf_char,
     },
     model::{Chrome, Document, Inline},
     theme::Theme,
@@ -62,6 +64,8 @@ use crate::{
 /// An error produced while rendering the PDF.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RenderError {
+    /// A configured budget was exhausted before a complete PDF was available.
+    Limit(LimitError),
     /// The theme's page width or height is not a positive, finite size.
     InvalidPageSize { width: f32, height: f32 },
     /// krilla failed to serialize the document, most commonly a validation
@@ -74,6 +78,7 @@ pub enum RenderError {
 impl fmt::Display for RenderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Limit(error) => error.fmt(f),
             Self::InvalidPageSize { width, height } => {
                 write!(f, "invalid page size: {width} x {height} pt")
             }
@@ -84,6 +89,12 @@ impl fmt::Display for RenderError {
 }
 
 impl std::error::Error for RenderError {}
+
+impl From<LimitError> for RenderError {
+    fn from(error: LimitError) -> Self {
+        Self::Limit(error)
+    }
+}
 
 /// The document-level metadata written to the PDF: the title and language
 /// (both required by PDF/UA) and the creation date (required by PDF/A).
@@ -144,7 +155,16 @@ pub struct Part<'a> {
 /// same `document` (and the same `fonts`): the structure tree indexes into
 /// node ids allocated during layout, and a mismatched pair panics.
 pub fn render(layout: &Layout, document: &Document, fonts: &Fonts) -> Result<Vec<u8>, RenderError> {
-    render_many(
+    Ok(render_with_diagnostics(layout, document, fonts)?.bytes)
+}
+
+/// Paint an existing layout and report both layout and PDF adjustments.
+pub fn render_with_diagnostics(
+    layout: &Layout,
+    document: &Document,
+    fonts: &Fonts,
+) -> Result<Output, RenderError> {
+    render_many_with_diagnostics(
         &[Part { layout, document }],
         &PdfMetadata::from(document),
         fonts,
@@ -175,6 +195,16 @@ pub fn render_many(
     metadata: &PdfMetadata,
     fonts: &Fonts,
 ) -> Result<Vec<u8>, RenderError> {
+    Ok(render_many_with_diagnostics(parts, metadata, fonts)?.bytes)
+}
+
+/// As [`render_many`], collecting warnings across all parts.
+pub fn render_many_with_diagnostics(
+    parts: &[Part<'_>],
+    metadata: &PdfMetadata,
+    fonts: &Fonts,
+) -> Result<Output, RenderError> {
+    let mut warnings = BTreeSet::new();
     if parts.is_empty() {
         return Err(RenderError::NoDocuments);
     }
@@ -208,7 +238,11 @@ pub fn render_many(
         let total = layout.pages.len();
         let theme = &document.theme;
         // Chrome is shaped here, in the document's language like its body.
-        let shaper = Shaper::new(fonts, document.language.as_deref());
+        warnings.extend(layout.warnings.iter().copied());
+        let mut painter = Painter {
+            fonts: Shaper::new(fonts, document.language.as_deref()),
+            warnings: &mut warnings,
+        };
         let header_baseline = theme.page.content_top() - theme.page.header_offset;
         let footer_baseline = theme.page.content_bottom() + theme.page.footer_offset;
 
@@ -225,7 +259,7 @@ pub fn render_many(
             let page_number = index + 1;
             draw_chrome(
                 &mut surface,
-                &shaper,
+                &mut painter,
                 theme,
                 &document.header,
                 header_baseline,
@@ -234,11 +268,11 @@ pub fn render_many(
                 ArtifactType::Header,
             );
             for element in &page.elements {
-                draw_element(&mut surface, fonts, element, idents);
+                draw_element(&mut surface, &mut painter, element, idents);
             }
             draw_chrome(
                 &mut surface,
-                &shaper,
+                &mut painter,
                 theme,
                 &document.footer,
                 footer_baseline,
@@ -309,7 +343,13 @@ pub fn render_many(
         .collect();
     pdf.set_outline(build_outline(&outlines, &title));
 
-    pdf.finish().map_err(RenderError::Serialize)
+    let bytes = pdf.finish().map_err(RenderError::Serialize)?;
+    Ok(Output { bytes, warnings })
+}
+
+struct Painter<'a> {
+    fonts: Shaper<'a>,
+    warnings: &'a mut BTreeSet<Warning>,
 }
 
 /// Draw one display-list element, wrapped in the marked-content sequence its
@@ -318,7 +358,7 @@ pub fn render_many(
 /// structure tree.
 fn draw_element(
     surface: &mut Surface,
-    fonts: &Fonts,
+    painter: &mut Painter,
     element: &Element,
     idents: &mut [Vec<Identifier>],
 ) {
@@ -326,7 +366,7 @@ fn draw_element(
         Element::Text(text) => match text.tag {
             Tagging::Content(node) => {
                 let id = surface.start_tagged(ContentTag::Span(SpanTag::empty()));
-                draw_text(surface, fonts, text);
+                draw_text(surface, painter, text);
                 surface.end_tagged();
                 idents[node].push(id);
             }
@@ -334,7 +374,7 @@ fn draw_element(
                 surface.start_tagged(ContentTag::Artifact(Artifact::with_kind(
                     ArtifactType::Other,
                 )));
-                draw_text(surface, fonts, text);
+                draw_text(surface, painter, text);
                 surface.end_tagged();
             }
         },
@@ -369,17 +409,99 @@ fn draw_element(
     }
 }
 
+/// PDF/A forbids glyph zero (.notdef). After exhausting font fallbacks,
+/// substitute a visible marker in the same face. Keep the original text
+/// ranges for extraction and advances for layout, leaving cached glyphs intact.
+fn printable_glyphs<'a>(
+    fonts: &Shaper,
+    style: Style,
+    glyphs: &'a [KrillaGlyph],
+) -> Cow<'a, [KrillaGlyph]> {
+    let missing = |g: &KrillaGlyph| g.glyph_id.to_u32() == 0;
+    if !glyphs.iter().any(missing) {
+        return Cow::Borrowed(glyphs);
+    }
+    let marker = ["�", "□", "?"].into_iter().find_map(|s| {
+        let shaped = fonts.shape(style, s);
+        match &*shaped.glyphs {
+            [g] if !missing(g) => Some(g.glyph_id),
+            _ => None,
+        }
+    });
+    let Some(marker) = marker else {
+        return Cow::Borrowed(glyphs);
+    };
+    let mut printable = glyphs.to_vec();
+    for glyph in &mut printable {
+        if missing(glyph) {
+            glyph.glyph_id = marker;
+        }
+    }
+    Cow::Owned(printable)
+}
+
+/// PDF/A cannot map a glyph to a private-use code point. Keep the
+/// supplied font's symbol, but make its code (e.g. U+E000) extractable.
+/// All glyphs in a cluster must still refer to the same range.
+fn draw_run(
+    surface: &mut Surface,
+    painter: &mut Painter,
+    style: Style,
+    start: Point,
+    size: f32,
+    text: &str,
+    glyphs: &[KrillaGlyph],
+) {
+    let mut glyphs = printable_glyphs(&painter.fonts, style, glyphs);
+    if matches!(glyphs, Cow::Owned(_)) {
+        painter.warnings.insert(Warning::GlyphSubstituted);
+    }
+    let private =
+        |c: char| matches!(c as u32, 0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD);
+    let mut mapped = String::new();
+    let mut text = text;
+    if text.chars().any(private) {
+        painter.warnings.insert(Warning::PrivateUseMapping);
+        for cluster in glyphs
+            .to_mut()
+            .chunk_by_mut(|a, b| a.text_range == b.text_range)
+        {
+            let from = mapped.len();
+            for c in text[cluster[0].text_range.clone()].chars() {
+                if private(c) {
+                    mapped.push_str(&format!("U+{:04X}", c as u32));
+                } else {
+                    mapped.push(c);
+                }
+            }
+            for glyph in cluster {
+                glyph.text_range = from..mapped.len();
+            }
+        }
+        text = &mapped;
+    }
+    surface.draw_glyphs(
+        start,
+        &glyphs,
+        painter.fonts.krilla_font(style),
+        text,
+        size,
+        false,
+    );
+}
+
 /// Draw a run of already-shaped glyphs (no tagging; the caller wraps it).
-fn draw_text(surface: &mut Surface, fonts: &Fonts, text: &TextElement) {
+fn draw_text(surface: &mut Surface, painter: &mut Painter, text: &TextElement) {
     surface.set_stroke(None);
     surface.set_fill(Some(solid_fill(text.color)));
-    surface.draw_glyphs(
+    draw_run(
+        surface,
+        painter,
+        text.style,
         Point::from_xy(text.x, text.baseline),
-        &text.glyphs,
-        fonts.krilla_font(text.style),
-        &text.text,
         text.size,
-        false,
+        &text.text,
+        &text.glyphs,
     );
 }
 
@@ -435,7 +557,7 @@ fn draw_stroke(
 #[allow(clippy::too_many_arguments)]
 fn draw_chrome(
     surface: &mut Surface,
-    fonts: &Shaper,
+    painter: &mut Painter,
     theme: &Theme,
     chrome: &Chrome,
     baseline: f32,
@@ -456,7 +578,23 @@ fn draw_chrome(
             None
         }
         .unwrap_or(theme.font_size.chrome);
-        let spans = content.resolve(page, total);
+        let mut spans = content.resolve(page, total);
+        for span in &mut spans {
+            if let Some(width) = &mut span.fill_in {
+                let allowed = width.max(0.).min(geometry.content_width().max(0.));
+                if *width != allowed {
+                    painter.warnings.insert(Warning::FillInConstrained);
+                    *width = allowed;
+                }
+            }
+        }
+        if spans.iter().any(|span| {
+            span.text
+                .chars()
+                .any(|c| invalid_pdf_char(c) || (c.is_control() && !collapses(c)))
+        }) {
+            painter.warnings.insert(Warning::InvalidCharacterRemoved);
+        }
         let lines = if geometry.chrome_line_height.is_some() {
             chrome_lines(spans)
         } else {
@@ -481,11 +619,12 @@ fn draw_chrome(
                 0 => geometry.content_left(),
                 1 => {
                     geometry.content_left()
-                        + (geometry.content_width() - spans_width(&line, fonts, size)) / 2.0
+                        + (geometry.content_width() - spans_width(&line, &painter.fonts, size))
+                            / 2.0
                 }
-                _ => geometry.content_right() - spans_width(&line, fonts, size),
+                _ => geometry.content_right() - spans_width(&line, &painter.fonts, size),
             };
-            draw_spans(surface, fonts, theme, &line, x, y, size, artifact);
+            draw_spans(surface, painter, theme, &line, x, y, size, artifact);
             y += advance(&line);
         }
     }
@@ -519,7 +658,7 @@ fn chrome_text(text: &str) -> String {
         .filter_map(|c| {
             if collapses(c) {
                 Some(' ')
-            } else if c.is_control() {
+            } else if c.is_control() || invalid_pdf_char(c) {
                 None
             } else {
                 Some(c)
@@ -553,7 +692,7 @@ fn spans_width(spans: &[Inline], fonts: &Shaper, size: f32) -> f32 {
 #[allow(clippy::too_many_arguments)]
 fn draw_spans(
     surface: &mut Surface,
-    fonts: &Shaper,
+    painter: &mut Painter,
     theme: &Theme,
     spans: &[Inline],
     mut x: f32,
@@ -584,16 +723,17 @@ fn draw_spans(
             surface.set_stroke(None);
             surface.set_fill(Some(solid_fill(color)));
             // One piece per face: a fallback draws what the style's face lacks.
-            for (face, piece) in fonts.split(style, &text) {
+            for (face, piece) in painter.fonts.split(style, &text) {
                 let text = &text[piece];
-                let shaped = fonts.shape(face, text);
-                surface.draw_glyphs(
+                let shaped = painter.fonts.shape(face, text);
+                draw_run(
+                    surface,
+                    painter,
+                    face,
                     Point::from_xy(x, baseline),
-                    &shaped.glyphs,
-                    fonts.krilla_font(face),
-                    text,
                     size,
-                    false,
+                    text,
+                    &shaped.glyphs,
                 );
                 x += shaped.width(size);
             }

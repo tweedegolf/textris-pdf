@@ -13,8 +13,8 @@
 mod style;
 
 pub use style::{
-    Align, Borders, BoxStyle, CellStyle, ColumnWidth, ColumnWidths, RowFormat, Rule, TableFormat,
-    TableStyle, VerticalAlign,
+    Align, BlockStyle, Borders, BoxStyle, CellStyle, ColumnWidth, ColumnWidths, RowFormat, Rule,
+    TableFormat, TableStyle, VerticalAlign,
 };
 
 /// The RGB color type used throughout the theme and text APIs, re-exported
@@ -68,10 +68,16 @@ pub struct Theme {
     pub list: ListTheme,
     /// The document color palette.
     pub palette: Palette,
+    /// Named table styles that a Markdown `{ style = "name" }` attribute line
+    /// can select. `data` and `label` are built in and cannot be overridden.
+    pub table_styles: std::collections::BTreeMap<String, TableStyle>,
+    /// Named styles that a Markdown `{ style = "name" }` attribute line can
+    /// select for a heading, paragraph, list or quote.
+    pub block_styles: std::collections::BTreeMap<String, BlockStyle>,
 }
 
 /// Typography of a display paragraph or heading.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TextStyle {
     /// A standalone paragraph or title.
     Custom { size: f32, bold: bool, align: Align },

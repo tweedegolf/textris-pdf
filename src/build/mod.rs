@@ -727,7 +727,7 @@ impl Textris {
         options: &crate::markdown::ParseOptions,
     ) -> Result<&mut Self, crate::markdown::MarkdownParseError> {
         let (front_matter, blocks, source_lines) =
-            crate::markdown::parse::parse_document(source, options, &self.doc.theme.palette)?;
+            crate::markdown::parse::parse_document(source, options, &self.doc.theme)?;
         if let Some(front_matter) = front_matter {
             front_matter.apply(&mut self.doc);
         }

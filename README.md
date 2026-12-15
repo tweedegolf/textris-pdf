@@ -225,11 +225,14 @@ placeholders becomes a page counter.
 
 The body dialect is GitHub-flavored Markdown restricted to what the document
 model can express, plus attribute lines (`{ striped = false, widths = "auto 4
-3" }` binding to the next block) and directives (`@pagebreak`, `@spacer(2em)`);
-underscore runs are fill-in lines (`___(120)` for an explicit width) and
-`[#label]` references a heading's section number. The parser is strict:
-unknown attributes, malformed tables and unterminated emphasis are errors with
-a line number, not best-effort text. The full dialect reference lives in the
+3" }` binding to the next block) and directives (`@pagebreak`, `@spacer(2em)`).
+A `{ style = "name" }` attribute line picks a named style from the theme:
+`Theme::table_styles` for a table, `Theme::block_styles` for a heading,
+paragraph, list or quote. Underscore runs are fill-in lines (`___(120)`
+for an explicit width) and `[#label]` references a heading's section
+number. The parser is strict: unknown attributes, malformed tables and
+unterminated emphasis are errors with a line number, not best-effort text.
+The full dialect reference lives in the
 [`markdown::parse` rustdoc](src/markdown/parse.rs).
 [`tests/mantis-shrimp-example-input.md`](tests/mantis-shrimp-example-input.md)
 is a complete example: it re-authors the entire bundled field guide (chrome and

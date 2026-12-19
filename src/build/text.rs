@@ -225,6 +225,11 @@ pub fn cell(t: impl IntoText) -> Cell {
     Cell::Text(t.into_inlines())
 }
 
+/// A table cell containing a centered checkbox.
+pub fn checkbox(checked: bool) -> Cell {
+    Cell::Checkbox(checked)
+}
+
 /// An empty table cell with a fill-in line along its bottom (a blank form
 /// field).
 pub fn fill_in() -> Cell {

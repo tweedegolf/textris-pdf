@@ -90,7 +90,17 @@ build / (markdown -> parse) -> model -> layout -> render -> PDF
 | [`render`](src/render.rs) | Paint the primitives into a tagged PDF with krilla; add the running header and footer, structure tree, metadata and outline |
 | [`theme`](src/theme/) | Configurable design tokens (`Theme`): font sizes, colors, spacing, table/checkbox metrics, and per-table `TableStyle`s |
 
-Two design choices worth knowing:
+[Measurement](src/layout/measure.rs) produces wrapped lines, heights and
+legal starting positions for pagination and painting. The engine retains
+one block or the group needed for section placement or vertical fill.
+Columns that stack at a different width are measured again.
+[Table layout](src/layout/table.rs) coordinates
+[column sizing](src/layout/table/columns.rs),
+[row splitting](src/layout/table/fragment.rs) and
+[painting](src/layout/table/paint.rs). Continuation pages reuse the
+measured header.
+
+### Other design choices
 
 - **Shaping is done with `harfrust`, not krilla.** krilla can draw glyphs but
   keeps its font metrics private, so line breaking and column sizing need their
@@ -236,11 +246,14 @@ placeholders becomes a page counter.
 
 The body dialect is GitHub-flavored Markdown restricted to what the document
 model can express, plus attribute lines (`{ striped = false, widths = "auto 4
-3" }` binding to the next block) and directives (`@pagebreak`, `@spacer(2em)`);
-underscore runs are fill-in lines (`___(120)` for an explicit width) and
-`[#label]` references a heading's section number. The parser is strict:
-unknown attributes, malformed tables and unterminated emphasis are errors with
-a line number, not best-effort text. The full dialect reference lives in the
+3" }` binding to the next block) and directives (`@pagebreak`, `@spacer(2em)`).
+A `{ style = "name" }` attribute line picks a named style from the theme:
+`Theme::table_styles` for a table, `Theme::block_styles` for a heading,
+paragraph, list or quote. Underscore runs are fill-in lines (`___(120)`
+for an explicit width) and `[#label]` references a heading's section
+number. The parser is strict: unknown attributes, malformed tables and
+unterminated emphasis are errors with a line number, not best-effort text.
+The full dialect reference lives in the
 [`markdown::parse` rustdoc](src/markdown/parse.rs).
 [`tests/mantis-shrimp-example-input.md`](tests/mantis-shrimp-example-input.md)
 is a complete example: it re-authors the entire bundled field guide (chrome and
@@ -274,8 +287,9 @@ What that gives you, for free, from the ordinary builder calls:
   with header cells scoped to their column) are emitted as a structure tree in
   reading order, independent of where things land on the page.
 - **Marked content everywhere.** Text is tagged content linked to its structure
-  node; backgrounds, rules, checkboxes and the running header/footer are marked
-  as artifacts and excluded from the reading order. A table header repeated atop
+  node. Checkbox cells provide `[x]` or `[ ]` as PDF replacement text. Backgrounds,
+  rules, task list markers and the running header/footer are marked as
+  artifacts and excluded from the reading order. A table header repeated atop
   a continuation page is tagged once and redrawn as an artifact, so assistive
   technology reads it a single time.
 - **Metadata & navigation.** The document title (shown by viewers), language,
@@ -312,6 +326,13 @@ axis, so no separate bold/italic files are needed:
 Variation coordinates are applied both when embedding the font (krilla's
 `Font::new_variable`) and before every shaping pass (`harfrust`), so measurement
 and drawing always agree on the exact instance.
+
+Use `Fonts::with_fallback` for symbols or scripts outside the primary fonts.
+If no face covers a character, the PDF renderer tries `�`, `□`, then `?` in
+the original face. The printed mark keeps the original character available
+for text extraction. Private-use symbols retain their glyph when available
+and extract as a code such as `U+E000`. A font without a suitable mark can
+still cause a validation error.
 
 Three constructors, from most to least convenient:
 
@@ -411,6 +432,119 @@ doc.table_styled(&plain, ["a", "b"], [[text("1"), text("2")]]); // referenced st
 doc.table(["a", "b"], [[text("1"), text("2")]]);                // built-in data
 doc.label_table([["Observer", "Value"]]);                       // built-in label
 ```
+
+### Styling Markdown forms
+
+Ordinary headings, task lists, blockquotes and pipe tables can carry the
+content of a form. Give all tables the same PDF treatment with
+`theme.table.format`. A specific `TableStyle::format` replaces that default
+for one table. Column alignment in the Markdown still applies unless a
+`CellStyle` overrides it.
+
+```rust
+use textris_pdf::{
+    build::Textris,
+    markdown::ParseOptions,
+    theme::{Rule, TableFormat, Theme},
+};
+
+let source = "# Inspection
+
+| Location | Checked |
+| --- | :---: |
+| Entrance | [x] |
+| Exit | [ ] |
+
+---
+
+## Comments
+
+Record any **outstanding** issues.
+";
+
+let mut theme = Theme::default();
+let mut grid = TableFormat::default();
+grid.header.bold = true;
+grid.header.italic = Some(false);
+grid.header.borders.bottom = Some(Rule::solid(1.0, theme.palette.text));
+grid.body.min_height = Some(22.0);
+theme.table.format = Some(Box::new(grid));
+theme.page.chrome_line_height = Some(12.0);
+theme.spacing.prose_width = 0.8;
+
+let mut form = Textris::with_theme(theme);
+form.header_left("Site inspection\nField team");
+form.push_markdown(source, &ParseOptions {
+    thematic_page_breaks: true,
+    ..Default::default()
+})?;
+form.render_to_file("inspection.pdf", &fonts)?;
+```
+
+- A standalone `---` between blocks becomes a page break when enabled.
+  The default parser still rejects thematic breaks. A cell containing only
+  `[ ]`, `[x]` or `[X]` draws a checkbox. Escape the opening bracket for literal text.
+- `Theme::headings` controls weight, width and a left rule per level.
+  `trim_leading` measures from the first line's cap top to the last baseline.
+  Set the block gaps to leave room for descenders.
+- `TableFormat` separates header and body settings. Its `cells` vectors apply
+  by column, starting at index zero. With `fixed_layout`, a long word wraps
+  without widening a fractional column at the expense of a fixed field.
+- `chrome_line_height` enables explicit newlines in running headers and footers
+  (`<br>` in front matter). Headers grow down and footers grow up. Reserve
+  enough room using the page margins and offsets.
+
+For layouts that depend on the document structure, use `Textris::build()`
+and style the resulting `Document::blocks` before calling `layout::layout`
+and `render::render`. Rust can group existing blocks into equal-width
+`Block::Columns`, insert a `Block::Rule`, use `Block::Display` for a subtitle,
+or put `Block::VerticalFill` before a bottom-aligned total. Columns that
+exceed one page stack at full width. Markdown and DOCX exports preserve
+the column content in reading order and omit print-only rules and fill.
+
+## Limits and diagnostics
+
+`Textris::render`, `Bundle::render` and `Textris::to_docx` use the default
+[limits](src/limits.rs) and return bytes. To inspect adjustments or choose
+limits for a particular export, use the corresponding `_with_limits` method.
+
+```rust
+use textris_pdf::{Limits, Warning};
+
+let limits = Limits { max_pages: 200, ..Limits::default() };
+let output = doc.render_with_limits(&fonts, &limits)?;
+if output.warnings.contains(&Warning::GlyphSubstituted) {
+    eprintln!("Some characters needed a replacement glyph.");
+}
+std::fs::write("out.pdf", output.bytes)?;
+```
+
+Each warning appears once per output. The live editor shows warnings below
+the source and keeps the preview available. PDF warnings cover glyph substitution,
+private-use mappings, removed characters, constrained widths and writing
+space, stacked columns and headers that could not repeat. A row minimum
+above `max_spacer_pages` (100 by default) falls back to one page of writing
+space. Setting it to zero disables optional row minima. Text still flows
+across pages. Word export caps inline fields at `max_fill_chars` (4,096
+underscores) and all generated inline underscores at `max_text_bytes`.
+It preserves eight levels of box styling and keeps deeper content in
+reading order. Both adjustments produce warnings.
+
+Hard limits stop the operation without returning a partial document.
+PDF builders return `RenderError::Limit`. DOCX returns an `io::Error`
+containing the `LimitError`. The defaults allow 8 MiB of static text,
+32 nested boxes or columns (configurable up to 64), 500,000 model items
+and up to 500,000 block measurements. Ragged tables count every cell in
+the rectangular grid. PDF generation also allows 10,000 pages and
+1,000,000 drawing elements. A bundle shares these budgets across its parts.
+These counts bound specific operations. They do not cap total memory or
+the work performed by caller-provided page counter functions.
+
+`ParseOptions::limits` applies source byte and blockquote depth limits to
+each Markdown parse. Set it separately when customizing both parsing and
+export. For manual pipelines, use `layout::layout_with_limits` and
+`render::render_with_diagnostics`. The infallible `layout::layout` is for
+trusted models and skips the hard limits.
 
 ## Extending
 

@@ -19,8 +19,8 @@
 //! A character the face of its style has no glyph for is drawn from another
 //! face instead: first the fallback faces added with
 //! [`Fonts::with_fallback`], in order, then the monospace face (the regular
-//! one for monospace text). Only a character none of them has is drawn as the
-//! font's "missing glyph" box.
+//! one for monospace text). If all miss, PDF rendering tries a replacement
+//! mark in the original face while preserving the original text for extraction.
 //!
 //! Shaping is left-to-right only: right-to-left scripts (Hebrew, Arabic) are
 //! not supported and would render in the wrong visual order.

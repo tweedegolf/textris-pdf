@@ -35,6 +35,8 @@ pub type NodeId = usize;
 /// can treat a `Layout` as `&[Page]`.
 #[derive(Debug, Default)]
 pub struct Layout {
+    /// Adjustments made while paginating this document.
+    pub warnings: std::collections::BTreeSet<crate::Warning>,
     /// The laid-out pages, in order.
     pub pages: Vec<Page>,
     /// The logical structure tree's top-level nodes, in reading order.
@@ -80,8 +82,7 @@ pub struct Page {
 /// A drawing primitive positioned in page space.
 ///
 /// A [`Text`](Element::Text) run belongs to the logical structure (its
-/// [`Tagging`] says which node); rectangles and strokes are always decorative
-/// and are emitted as artifacts, excluded from the structure tree.
+/// [`Tagging`] says which node). Rectangles and unlabeled strokes are artifacts.
 #[derive(Debug, Clone)]
 pub enum Element {
     /// A run of shaped glyphs drawn from `(x, baseline)`.
@@ -100,6 +101,9 @@ pub enum Element {
         width: f32,
         color: rgb::Color,
         closed: bool,
+        dotted: bool,
+        /// Replacement text for a symbol that carries content, e.g. a checked cell.
+        actual_text: Option<(NodeId, &'static str)>,
     },
 }
 

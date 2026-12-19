@@ -10,26 +10,35 @@
 
 mod display;
 mod list;
+mod measure;
 mod pagination;
 mod table;
 #[cfg(feature = "docx")]
 pub(crate) use table::distribute_columns;
 #[cfg(test)]
+mod properties;
+#[cfg(test)]
 mod tests;
 mod text;
 
-pub(crate) use text::collapses;
-use text::kept_lines;
+pub(crate) use text::{collapses, invalid_pdf_char};
 
 pub use display::{
     Element, Layout, NodeId, OutlineEntry, Page, StructNode, StructTag, Tagging, TextElement,
 };
 
+use measure::{Body, Flow, Measured, Paragraph};
+use std::collections::BTreeSet;
+
 use crate::{
+    LimitError, Limits, Warning,
     fonts::{Fonts, Shaper, Style},
-    model::{Block, Document, plain_text},
-    theme::{BoxStyle, Theme},
+    limits::{charge, check_document},
+    model::{Block, Document},
+    theme::{BoxStyle, TextStyle, Theme},
 };
+
+type LayoutResult<T = ()> = Result<T, LimitError>;
 
 /// Tolerance for "does this fit" checks on `f32` lengths, absorbing the
 /// rounding that creeps in when a bound is derived from the very lengths
@@ -44,18 +53,54 @@ const FIT_EPSILON: f32 = 0.01;
 /// Lay out a whole document, using the document's own [`Theme`], into pages of
 /// drawing primitives plus the logical structure and outline needed to render a
 /// tagged, accessible PDF (see [`Layout`]).
+///
+/// This infallible entry point is for trusted models. Use [`layout_with_limits`]
+/// to bound resource use or handle excessive nesting as an error.
 pub fn layout(document: &Document, fonts: &Fonts) -> Layout {
-    let mut engine = Engine::new(fonts, &document.theme);
-    engine.fonts = Shaper::new(fonts, document.language.as_deref());
-    engine.layout_flow(&document.blocks, false);
-    Layout {
+    let mut trusted = Limits {
+        max_pages: usize::MAX,
+        max_items: usize::MAX,
+        max_elements: usize::MAX,
+        ..Limits::default()
+    };
+    layout_budgeted(document, fonts, &mut trusted).expect("unbounded layout exhausted usize")
+}
+
+/// Apply hard limits before and during layout. No partial layout is returned.
+pub fn layout_with_limits(
+    document: &Document,
+    fonts: &Fonts,
+    limits: &Limits,
+) -> Result<Layout, LimitError> {
+    check_document(document, *limits)?;
+    let mut remaining = *limits;
+    layout_budgeted(document, fonts, &mut remaining)
+}
+
+/// The builder has already checked model size before cloning. Carry the
+/// remaining page, measurement and display-list budgets between bundle parts.
+pub(crate) fn layout_budgeted(
+    document: &Document,
+    fonts: &Fonts,
+    remaining: &mut Limits,
+) -> LayoutResult<Layout> {
+    charge(&mut remaining.max_pages, 1, LimitError::Pages)?;
+    let shaper = Shaper::new(fonts, document.language.as_deref());
+    let mut engine = Engine::with_limits(shaper, &document.theme, *remaining);
+    engine.layout_document(document)?;
+    *remaining = engine.remaining;
+    if engine.removed_char.get() {
+        engine.warnings.insert(Warning::InvalidCharacterRemoved);
+    }
+    Ok(Layout {
+        warnings: engine.warnings,
         pages: engine.pages,
         structure: engine.structure.roots,
         outline: engine.outline,
         nodes: engine.structure.next_id,
         block_pages: engine.block_pages,
         block_tops: engine.block_tops,
-    }
+    })
 }
 
 /// Builds the logical structure tree incrementally as the engine walks the
@@ -114,10 +159,28 @@ enum Kind {
 
 fn kind_of(block: &Block) -> Kind {
     match block.inner() {
-        Block::Heading { level, .. } => Kind::Heading(*level),
-        Block::Spacer(_) => Kind::Spacer,
+        Block::Heading { level, .. }
+        | Block::Display {
+            style: TextStyle::Heading(level),
+            ..
+        } => Kind::Heading(*level),
+        Block::VerticalFill | Block::Spacer(_) => Kind::Spacer,
         _ => Kind::Other,
     }
+}
+
+fn starts_section(block: &Block) -> bool {
+    matches!(
+        block.inner(),
+        Block::Heading { .. } | Block::Display { level: Some(_), .. }
+    )
+}
+
+/// Page breaks and vertical fill only affect top-level flow.
+fn nested_blocks(blocks: &[Block]) -> impl Iterator<Item = &Block> {
+    blocks
+        .iter()
+        .filter(|b| !matches!(b.inner(), Block::PageBreak | Block::VerticalFill))
 }
 
 /// The inner content width of a box laid out within `outer` width.
@@ -129,15 +192,17 @@ struct Engine<'a> {
     /// The fonts, shaping in the document's language.
     fonts: Shaper<'a>,
     theme: &'a Theme,
+    remaining: Limits,
+    warnings: BTreeSet<Warning>,
+    removed_char: std::cell::Cell<bool>,
     pages: Vec<Page>,
     /// Current vertical pen position (distance from the top of the page).
     y: f32,
-    /// Available region, narrowed vertically by callout padding.
-    top: f32,
-    bottom: f32,
     /// Left edge of the current content region. Normally the page's content
     /// margin, but narrowed while laying out the inside of a box.
     left: f32,
+    top: f32,
+    bottom: f32,
     /// Right edge of the current content region.
     right: f32,
     /// The logical structure tree being assembled alongside the pages.
@@ -156,10 +221,18 @@ struct Engine<'a> {
 }
 
 impl<'a> Engine<'a> {
+    #[cfg(test)]
     fn new(fonts: &'a Fonts, theme: &'a Theme) -> Self {
+        Self::with_limits(Shaper::new(fonts, None), theme, Limits::default())
+    }
+
+    fn with_limits(fonts: Shaper<'a>, theme: &'a Theme, remaining: Limits) -> Self {
         Self {
-            fonts: Shaper::new(fonts, None),
+            fonts,
             theme,
+            remaining,
+            warnings: BTreeSet::new(),
+            removed_char: std::cell::Cell::new(false),
             pages: vec![Page::default()],
             y: theme.page.content_top(),
             top: theme.page.content_top(),
@@ -194,15 +267,16 @@ impl<'a> Engine<'a> {
     /// record is patched to where the block really landed: the top of the
     /// next page ([`ensure`](Self::ensure) breaks exactly one page at a time,
     /// with content following immediately).
-    fn layout_top_level_block(&mut self, block: &Block, attached: bool) {
+    fn layout_top_level_block(&mut self, block: &Measured, attached: bool) -> LayoutResult {
         let page = self.pages.len() - 1;
         let elements = self.pages[page].elements.len();
         self.record_block_start();
-        self.layout_block(block, attached);
+        self.layout_block(block, attached)?;
         if self.pages.len() - 1 > page && self.pages[page].elements.len() == elements {
             *self.block_pages.last_mut().expect("just recorded") = page + 1;
             *self.block_tops.last_mut().expect("just recorded") = self.theme.page.content_top();
         }
+        Ok(())
     }
 
     /// Width of the current content region.
@@ -214,13 +288,21 @@ impl<'a> Engine<'a> {
         self.pages.last_mut().expect("always at least one page")
     }
 
-    fn push(&mut self, element: Element) {
-        self.page().elements.push(element);
+    fn reserve_elements(&mut self, n: usize) -> LayoutResult {
+        charge(&mut self.remaining.max_elements, n, LimitError::Elements)
     }
 
-    fn new_page(&mut self) {
+    fn push(&mut self, element: Element) -> LayoutResult {
+        self.reserve_elements(1)?;
+        self.page().elements.push(element);
+        Ok(())
+    }
+
+    fn new_page(&mut self) -> LayoutResult {
+        charge(&mut self.remaining.max_pages, 1, LimitError::Pages)?;
         self.pages.push(Page::default());
         self.y = self.top;
+        Ok(())
     }
 
     /// Whether `height` no longer fits on the current page *and* breaking to a
@@ -231,10 +313,11 @@ impl<'a> Engine<'a> {
 
     /// Break to a new page if `height` would not fit (see
     /// [`needs_break`](Self::needs_break)).
-    fn ensure(&mut self, height: f32) {
+    fn ensure(&mut self, height: f32) -> LayoutResult {
         if self.needs_break(height) {
-            self.new_page();
+            self.new_page()?;
         }
+        Ok(())
     }
 
     /// Vertical gap to insert before a block of the given kind.
@@ -244,7 +327,16 @@ impl<'a> Engine<'a> {
             (None, _) => 0.0,
             // A spacer *is* the gap between its neighbours.
             (Some(Kind::Spacer), _) | (_, Kind::Spacer) => 0.0,
-            (Some(Kind::Heading(_)), Kind::Heading(_)) => 0.0,
+            (Some(Kind::Heading(a)), Kind::Heading(b)) => {
+                if spacing.space_adjacent_headings {
+                    spacing
+                        .heading_below
+                        .level(a)
+                        .max(spacing.heading_above.level(b))
+                } else {
+                    0.0
+                }
+            }
             (_, Kind::Heading(level)) => spacing.heading_above.level(level),
             (Some(Kind::Heading(level)), _) => spacing.heading_below.level(level),
             _ => spacing.block,
@@ -253,51 +345,78 @@ impl<'a> Engine<'a> {
 
     /// Start a new page, unless the current one is still empty (in which case
     /// breaking would leave a blank page behind).
-    fn force_page_break(&mut self) {
+    fn force_page_break(&mut self) -> LayoutResult {
         if self.y > self.theme.page.content_top() || !self.page().elements.is_empty() {
-            self.new_page();
+            self.new_page()?;
         }
+        Ok(())
     }
 
-    fn layout_block(&mut self, block: &Block, attached: bool) {
-        let text_color = self.theme.palette.text;
-        match block {
-            Block::Heading { level, content, .. } => {
-                let title = plain_text(content);
-                // A heading with no visible text draws nothing and is skipped
-                // entirely: an empty title would fail PDF/UA validation.
-                if title.trim().is_empty() {
-                    return;
-                }
-                let size = self.theme.font_size.heading(*level);
-                let id = self.structure.leaf(StructTag::Heading {
-                    level: *level,
-                    title: title.clone(),
-                });
-                self.current_tag = Tagging::Content(id);
-                let (page_index, y) = self.layout_paragraph(content, size, true, false, text_color);
-                self.outline.push(OutlineEntry {
-                    level: *level,
-                    title,
-                    page_index,
-                    y,
-                });
-            }
-            Block::Paragraph(inlines) => {
-                let size = self.theme.font_size.body;
-                let id = self.structure.leaf(StructTag::Paragraph);
-                self.current_tag = Tagging::Content(id);
-                self.layout_paragraph(inlines, size, false, false, text_color);
-            }
-            Block::Table(table) => self.layout_table(table, attached),
-            Block::Paginated { .. } => unreachable!("layout_flow unwraps blocks"),
-            Block::TaskList(items) => self.layout_task_list(items),
-            Block::BulletList(items) => self.layout_bullet_list(items),
-            Block::OrderedList { marker, items } => self.layout_ordered_list(*marker, items),
-            Block::Box { style, content } => self.layout_box(style, content),
-            Block::PageBreak => self.force_page_break(),
-            Block::Spacer(height) => self.y += height,
+    fn layout_block(&mut self, block: &Measured, attached: bool) -> LayoutResult {
+        if block.width_constrained {
+            self.warnings.insert(Warning::WidthConstrained);
         }
+        let right = self.right;
+        self.right = self.left + block.width;
+        match &block.body {
+            Body::Text(text) => self.layout_display(text)?,
+            Body::Rule(rule) => {
+                self.ensure(0.)?;
+                self.push(rule_element(
+                    *rule,
+                    (self.left, self.y),
+                    (self.right, self.y),
+                ))?;
+            }
+            Body::Space => self.y += block.height,
+            Body::Table(table) => self.layout_table(table, attached)?,
+            Body::List(list) => self.layout_list(list)?,
+            Body::Box(style, flow) => self.layout_box(style, flow)?,
+            Body::Columns { groups, step } => self.layout_columns(groups, *step, block.height)?,
+        }
+        self.right = right;
+        Ok(())
+    }
+
+    fn layout_display(&mut self, text: &Paragraph) -> LayoutResult {
+        let tag = match &text.heading {
+            Some((level, title)) => StructTag::Heading {
+                level: *level,
+                title: title.clone(),
+            },
+            None => StructTag::Paragraph,
+        };
+        self.current_tag = Tagging::Content(self.structure.leaf(tag));
+        let (start, top) =
+            self.layout_paragraph(&text.lines, text.size, text.align, self.theme.palette.text)?;
+        if let Some((level, title)) = &text.heading {
+            self.outline.push(OutlineEntry {
+                level: *level,
+                title: title.clone(),
+                page_index: start,
+                y: top,
+            });
+        }
+        if let Some((rule, gap, extend)) = text.rule {
+            self.reserve_elements(self.pages.len() - start)?;
+            let x = self.left - gap;
+            for i in start..self.pages.len() {
+                let y0 = if i == start {
+                    top
+                } else {
+                    self.theme.page.content_top()
+                };
+                let y1 = if i + 1 == self.pages.len() {
+                    self.y
+                } else {
+                    self.theme.page.content_bottom()
+                };
+                self.pages[i]
+                    .elements
+                    .push(rule_element(rule, (x, y0 - extend), (x, y1 + extend)));
+            }
+        }
+        Ok(())
     }
 
     /// The uniform font size of a block's text lines, when the block is flowing
@@ -305,6 +424,7 @@ impl<'a> Engine<'a> {
     fn text_size(&self, block: &Block) -> Option<f32> {
         match block.inner() {
             Block::Heading { level, .. } => Some(self.theme.font_size.heading(*level)),
+            Block::Display { style, .. } => Some(style.resolve(self.theme).0),
             Block::Paragraph(_) => Some(self.theme.font_size.body),
             _ => None,
         }
@@ -313,6 +433,9 @@ impl<'a> Engine<'a> {
     /// Dead space between a text block's first line-box top and the cap top of
     /// its text. Zero for blocks that are not flowing text.
     fn leading_above(&self, block: &Block) -> f32 {
+        if self.theme.spacing.trim_leading {
+            return 0.0;
+        }
         self.text_size(block).map_or(0.0, |size| {
             self.fonts.ascent(Style::Regular, size) - self.fonts.cap_height(Style::Regular, size)
         })
@@ -322,6 +445,9 @@ impl<'a> Engine<'a> {
     /// bottom (a line's extra line-height leading all sits below the text).
     /// Zero for blocks that are not flowing text.
     fn leading_below(&self, block: &Block) -> f32 {
+        if self.theme.spacing.trim_leading {
+            return 0.0;
+        }
         self.text_size(block).map_or(0.0, |size| {
             size * self.theme.spacing.line_height
                 - self.fonts.ascent(Style::Regular, size)
@@ -329,9 +455,8 @@ impl<'a> Engine<'a> {
         })
     }
 
-    /// Draw a callout segment on each page used by its children. The flow
-    /// planner already reserved space for the first child and the padding.
-    fn layout_box(&mut self, style: &BoxStyle, content: &[Block]) {
+    /// Paint one background per occupied page, behind the child elements.
+    fn layout_box(&mut self, style: &BoxStyle, flow: &Flow) -> LayoutResult {
         let box_left = self.left + style.margin_x;
         let box_right = self.right - style.margin_x;
         let box_width = box_right - box_left;
@@ -353,7 +478,7 @@ impl<'a> Engine<'a> {
         self.bottom -= style.padding_y + style.margin_y;
         self.y = box_top + style.padding_y;
         self.structure.open(StructTag::Div);
-        let last = self.layout_flow(content, true);
+        self.place_flow(flow, false, true)?;
         self.structure.close();
         self.left = saved_left;
         self.right = saved_right;
@@ -361,9 +486,8 @@ impl<'a> Engine<'a> {
         let end_page = self.pages.len() - 1;
         self.top = content_top;
         self.bottom = content_bottom;
-        let bottom = (self.y - last.map_or(0.0, |block| self.leading_below(block))
-            + style.padding_y)
-            .min(content_bottom);
+        let bottom = (self.y - flow.trim_bottom + style.padding_y).min(content_bottom);
+        self.reserve_elements(end_page - start_page + 1)?;
         let segments = self.pages[start_page..=end_page].iter_mut();
         for (index, segment) in (start_page..).zip(segments) {
             let top = if index == start_page {
@@ -387,85 +511,45 @@ impl<'a> Engine<'a> {
                     x: box_left,
                     y: top,
                     w: box_width,
-                    h: (segment_bottom - top).max(0.0),
+                    h: segment_bottom - top,
                     fill: style.background,
                 },
             );
         }
 
         self.y = bottom + style.margin_y;
+        Ok(())
     }
 
-    // --- Measurement (dry-run height, no drawing) ------------------------
-
-    /// The total height a sequence of blocks would occupy at the given content
-    /// width, including the inter-block spacing.
-    fn measure_blocks(&self, blocks: &[Block], width: f32) -> f32 {
-        let mut height = 0.0;
-        let mut prev = None;
-        for (index, block) in blocks.iter().enumerate() {
-            let cur = kind_of(block);
-            if index > 0 {
-                height += self.gap_before(prev, cur);
-            }
-            height += self.measure_block(block, width);
-            prev = Some(cur);
+    fn layout_columns(&mut self, groups: &[Flow], step: Option<f32>, height: f32) -> LayoutResult {
+        if step.is_some() {
+            self.ensure(height)?;
+        } else if groups.len() > 1 {
+            self.warnings.insert(Warning::ColumnsStacked);
         }
-        height
+        let (left, top) = (self.left, self.y);
+        for (index, group) in groups.iter().enumerate() {
+            if let Some(step) = step {
+                self.left = left + index as f32 * step;
+                self.y = top;
+            }
+            self.place_flow(group, false, false)?;
+        }
+        self.left = left;
+        if step.is_some() {
+            self.y = top + height;
+        }
+        Ok(())
     }
+}
 
-    /// The height the contents of a box occupy: like
-    /// [`measure_blocks`](Self::measure_blocks) but with the visible-edge gap
-    /// accounting of [`layout_flow`](Self::layout_flow), and with
-    /// the dead leading above the first and below the last text block trimmed
-    /// so the box's padding measures to the visible text.
-    fn measure_box_blocks(&self, blocks: &[Block], width: f32) -> f32 {
-        let mut height = 0.0;
-        let mut prev: Option<&Block> = None;
-        for block in blocks {
-            if matches!(block.inner(), Block::PageBreak) {
-                continue;
-            }
-            height += self.flow_gap(prev, block, true);
-            height += self.measure_block(block, width);
-            prev = Some(block);
-        }
-        if let Some(last) = prev {
-            height -= self.leading_below(last);
-        }
-        height.max(0.0)
-    }
-
-    /// The height a single block would occupy at the given content width.
-    fn measure_block(&self, block: &Block, width: f32) -> f32 {
-        match block.inner() {
-            Block::Paginated { .. } => unreachable!("unwrapped above"),
-            Block::Heading { level, content, .. } => {
-                // Layout skips headings with no visible text.
-                if plain_text(content).trim().is_empty() {
-                    return 0.0;
-                }
-                let size = self.theme.font_size.heading(*level);
-                self.paragraph_height(content, size, true, false, width)
-            }
-            Block::Paragraph(inlines) => {
-                self.paragraph_height(inlines, self.theme.font_size.body, false, false, width)
-            }
-            Block::Table(table) => self.table_height(table, width),
-            Block::TaskList(items) => self.task_list_height(items, width),
-            Block::BulletList(items) => {
-                self.list_height(items, self.theme.list.bullet_indent, width)
-            }
-            Block::OrderedList { marker, items } => {
-                let indent = self.ordered_list_indent(*marker, items.len());
-                self.list_height(items, indent, width)
-            }
-            Block::Box { style, content } => {
-                let inner = self.measure_box_blocks(content, box_inner_width(style, width));
-                inner + 2.0 * style.padding_y + 2.0 * style.margin_y
-            }
-            Block::PageBreak => 0.0,
-            Block::Spacer(height) => *height,
-        }
+fn rule_element(rule: crate::theme::Rule, a: (f32, f32), b: (f32, f32)) -> Element {
+    Element::Stroke {
+        actual_text: None,
+        points: vec![a, b],
+        color: rule.color,
+        width: rule.width,
+        dotted: rule.dotted,
+        closed: false,
     }
 }

@@ -128,14 +128,25 @@ button:not(:disabled):hover {
   outline: none;
 }
 
+#warnings,
 .error {
   margin: 0;
   padding: 0.5rem 1rem;
   border-top: 1px solid var(--rule);
+  font-size: 0.8125rem;
+}
+
+#warnings {
+  max-height: 25%;
+  overflow: auto;
+  background: #fff6db;
+  color: #664600;
+}
+
+.error {
   background: #fdf1f1;
   color: var(--danger);
   font-family: ui-monospace, "SF Mono", Menlo, monospace;
-  font-size: 0.8125rem;
 }
 
 /* The 16px padding and page margin are PAGE_GUTTER in main.js. */

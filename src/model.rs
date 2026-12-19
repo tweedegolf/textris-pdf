@@ -150,6 +150,11 @@ fn number_headings(
                 }
                 *numbered = false;
             }
+            Block::Columns { columns, .. } => {
+                for column in columns {
+                    number_headings(column, counters, refs, prefix, ref_style);
+                }
+            }
             Block::Box { content, .. } => {
                 number_headings(content, counters, refs, prefix, ref_style)
             }
@@ -163,9 +168,10 @@ fn number_headings(
 fn resolve_refs_in_blocks(blocks: &mut [Block], refs: &HashMap<String, String>) {
     for block in blocks {
         match block.inner_mut() {
-            Block::Heading { content, .. } | Block::Paragraph(content) => {
-                resolve_refs_in_inlines(content, refs)
-            }
+            Block::Paginated { .. } => unreachable!("unwrapped above"),
+            Block::Display { content, .. }
+            | Block::Heading { content, .. }
+            | Block::Paragraph(content) => resolve_refs_in_inlines(content, refs),
             Block::TaskList(items) => {
                 for item in items {
                     resolve_refs_in_inlines(&mut item.content, refs);
@@ -188,8 +194,12 @@ fn resolve_refs_in_blocks(blocks: &mut [Block], refs: &HashMap<String, String>) 
                 }
             }
             Block::Box { content, .. } => resolve_refs_in_blocks(content, refs),
-            Block::PageBreak | Block::Spacer(_) => {}
-            Block::Paginated { .. } => unreachable!("unwrapped above"),
+            Block::Columns { columns, .. } => {
+                for column in columns {
+                    resolve_refs_in_blocks(column, refs);
+                }
+            }
+            Block::Rule(_) | Block::VerticalFill | Block::PageBreak | Block::Spacer(_) => {}
         }
     }
 }
@@ -247,6 +257,22 @@ pub enum Block {
         keep_with_next: bool,
         keep_together: bool,
     },
+    /// Display text with typography independent of its semantic role.
+    Display {
+        /// Some for a heading in the PDF outline, None for a paragraph.
+        level: Option<u8>,
+        content: Vec<Inline>,
+        style: crate::theme::TextStyle,
+    },
+    /// A full-width horizontal rule, with no intrinsic vertical space.
+    Rule(crate::theme::Rule),
+    /// Side-by-side groups, read one column at a time. Groups taller
+    /// than a page fall back to ordinary stacked flow. As in boxes,
+    /// explicit page breaks and vertical fill inside columns are ignored.
+    Columns { columns: Vec<Vec<Block>>, gap: f32 },
+    /// Expand to put the remaining content before the next page break
+    /// at the bottom of the current page (top-level only).
+    VerticalFill,
     /// An explicit page break: the following content starts on a fresh page.
     PageBreak,
     /// Fixed vertical space of the given height in points. No inter-block gap
@@ -436,6 +462,8 @@ pub enum Cell {
     Text(Vec<Inline>),
     /// An empty cell with a fill-in line along its bottom (a blank form field).
     FillIn,
+    /// A printed checkbox, centered in its cell.
+    Checkbox(bool),
     /// A deliberately empty cell: nothing is drawn.
     Blank,
     /// An empty cell that forces its row to be at least this many points tall.
@@ -455,8 +483,8 @@ impl Cell {
     /// or whitespace. A fill-in cell draws its line, so it is not blank.
     pub fn is_blank(&self) -> bool {
         match self {
-            Self::Text(inlines) => plain_text(inlines).trim().is_empty(),
-            Self::FillIn => false,
+            Self::Text(inlines) => inlines.iter().all(|run| run.text.trim().is_empty()),
+            Self::FillIn | Self::Checkbox(_) => false,
             Self::Blank | Self::Spacer(_) => true,
         }
     }

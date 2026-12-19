@@ -42,6 +42,7 @@ const els = {
   preview: document.getElementById("preview"),
   status: document.getElementById("status"),
   error: document.getElementById("error"),
+  warnings: document.getElementById("warnings"),
   levels: document.getElementById("levels"),
   fit: document.getElementById("fit"),
   download: document.getElementById("download"),
@@ -174,6 +175,7 @@ function render() {
     // every keystroke, and wasm-bindgen objects are not garbage collected.
     result = {
       pdf: rendered.pdf,
+      warnings: rendered.warnings,
       lines: rendered.lines,
       pages: rendered.pages,
       tops: rendered.tops,
@@ -186,6 +188,8 @@ function render() {
   }
 
   clearFailure();
+  els.warnings.textContent = result.warnings.join(" ");
+  els.warnings.hidden = result.warnings.length === 0;
   showPdf(result, view.state.doc.lines, performance.now() - started).catch((err) => {
     console.error(err);
     fail(`preview failed: ${err && err.message ? err.message : err}`);
@@ -552,6 +556,7 @@ function reportFailure(err) {
     message = err.message;
   }
 
+  els.warnings.hidden = true;
   els.error.hidden = false;
   els.error.textContent = line > 0 ? `line ${line}: ${message}` : message;
   setStatus("not rendered", "error");
@@ -605,6 +610,7 @@ function setStatus(text, state) {
 
 function fail(message) {
   setStatus("failed", "error");
+  els.warnings.hidden = true;
   els.error.hidden = false;
   els.error.textContent = message;
 }

@@ -65,14 +65,16 @@ mod text;
 #[cfg(feature = "markdown-parser")]
 pub(crate) use text::normalize;
 pub use text::{
-    IntoCell, IntoText, Text, blank, bold, cell, fill_in, italic, mono, muted, section_ref, spacer,
-    text,
+    IntoCell, IntoText, Text, blank, bold, cell, checkbox, fill_in, italic, mono, muted,
+    section_ref, spacer, text,
 };
 
 use std::{io, path::Path};
 
 use crate::{
+    Limits, Output,
     fonts::Fonts,
+    limits::check_document,
     model::{Block, Cell, Chrome, Document, Inline, ListMarker, SectionContent, Table, TaskItem},
     render::{Part, PdfMetadata, RenderError},
     theme::{BoxStyle, TableStyle, Theme},
@@ -349,7 +351,7 @@ impl Textris {
     /// rows, with an italic header and zebra-striped body.
     ///
     /// Each header and cell is any [`IntoCell`]: plain strings and rich
-    /// [`Text`] become text cells, and the [`cell`], [`fill_in`], [`blank`]
+    /// [`Text`] become text cells, and the [`cell`], [`checkbox`], [`fill_in`], [`blank`]
     /// and [`spacer`] helpers build the special cells. Because array literals
     /// must be homogeneous, mix kinds by wrapping every cell in a helper so
     /// the element type is uniform, e.g. `[text("1"), mono("18 cm")]` or
@@ -646,10 +648,21 @@ impl Textris {
     /// Lay out and render the document to tagged, accessible PDF/A-2A + PDF/UA-1
     /// bytes.
     pub fn render(&self, fonts: &Fonts) -> Result<Vec<u8>, RenderError> {
-        let mut doc = self.doc.clone();
-        doc.resolve_sections();
-        let laid_out = crate::layout::layout(&doc, fonts);
-        crate::render::render(&laid_out, &doc, fonts)
+        Ok(self.render_with_limits(fonts, &Limits::default())?.bytes)
+    }
+
+    /// Render a complete PDF and collect nonfatal adjustments.
+    pub fn render_with_limits(
+        &self,
+        fonts: &Fonts,
+        limits: &Limits,
+    ) -> Result<Output, RenderError> {
+        render_documents(
+            std::slice::from_ref(&self.doc),
+            &PdfMetadata::default(),
+            fonts,
+            limits,
+        )
     }
 
     /// Render the document and write the PDF to `path`.
@@ -668,9 +681,16 @@ impl Textris {
     /// Requires the `docx` cargo feature.
     #[cfg(feature = "docx")]
     pub fn to_docx(&self) -> io::Result<Vec<u8>> {
+        Ok(self.to_docx_with_limits(&Limits::default())?.bytes)
+    }
+
+    /// Export a Word file with explicit limits and diagnostics.
+    #[cfg(feature = "docx")]
+    pub fn to_docx_with_limits(&self, limits: &Limits) -> io::Result<Output> {
+        check_document(&self.doc, *limits).map_err(io::Error::other)?;
         let mut doc = self.doc.clone();
         doc.resolve_sections();
-        crate::docx::to_docx(&doc)
+        crate::docx::encode(&doc, limits)
     }
 
     /// Export the document as a Word `.docx` file and write it to `path`.
@@ -743,7 +763,7 @@ impl Textris {
         options: &crate::markdown::ParseOptions,
     ) -> Result<&mut Self, crate::markdown::MarkdownParseError> {
         let (front_matter, blocks, source_lines) =
-            crate::markdown::parse::parse_document(source, options, &self.doc.theme.palette)?;
+            crate::markdown::parse::parse_document(source, options, &self.doc.theme)?;
         if let Some(front_matter) = front_matter {
             front_matter.apply(&mut self.doc);
         }
@@ -888,28 +908,16 @@ impl Bundle {
     /// Lay out every document and render them, appended in order, into one
     /// tagged, accessible PDF/A-2A + PDF/UA-1 file.
     pub fn render(&self, fonts: &Fonts) -> Result<Vec<u8>, RenderError> {
-        let documents: Vec<Document> = self
-            .documents
-            .iter()
-            .map(|document| {
-                // Idempotent, so a document that arrived resolved is unchanged.
-                let mut document = document.clone();
-                document.resolve_sections();
-                document
-            })
-            .collect();
-        let layouts: Vec<_> = documents
-            .iter()
-            .map(|document| crate::layout::layout(document, fonts))
-            .collect();
-        let parts: Vec<Part<'_>> = layouts
-            .iter()
-            .zip(&documents)
-            .map(|(layout, document)| Part { layout, document })
-            .collect();
-        let fallback = documents.first().map(PdfMetadata::from).unwrap_or_default();
-        let metadata = self.metadata.clone().or(&fallback);
-        crate::render::render_many(&parts, &metadata, fonts)
+        Ok(self.render_with_limits(fonts, &Limits::default())?.bytes)
+    }
+
+    /// Render all parts against a shared budget and collect their warnings.
+    pub fn render_with_limits(
+        &self,
+        fonts: &Fonts,
+        limits: &Limits,
+    ) -> Result<Output, RenderError> {
+        render_documents(&self.documents, &self.metadata, fonts, limits)
     }
 
     /// Render the bundle and write the PDF to `path`.
@@ -917,6 +925,30 @@ impl Bundle {
         let pdf = self.render(fonts).map_err(io::Error::other)?;
         std::fs::write(path, pdf)
     }
+}
+
+fn render_documents(
+    source: &[Document],
+    metadata: &PdfMetadata,
+    fonts: &Fonts,
+    limits: &Limits,
+) -> Result<Output, RenderError> {
+    let mut input = *limits;
+    let mut layout = *limits;
+    let mut resolved = Vec::new();
+    for doc in source {
+        input = check_document(doc, input)?;
+        let mut document = doc.clone();
+        document.resolve_sections();
+        let pages = crate::layout::layout_budgeted(&document, fonts, &mut layout)?;
+        resolved.push((document, pages));
+    }
+    let parts: Vec<_> = resolved
+        .iter()
+        .map(|(document, layout)| Part { layout, document })
+        .collect();
+    let fallback = source.first().map(PdfMetadata::from).unwrap_or_default();
+    crate::render::render_many_with_diagnostics(&parts, &metadata.clone().or(&fallback), fonts)
 }
 
 impl<D: Into<Document>> Extend<D> for Bundle {

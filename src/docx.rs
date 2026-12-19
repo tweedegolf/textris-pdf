@@ -9,7 +9,7 @@
 //! Several shortcuts are taken where faithful styling is hard to express in the
 //! Word model and rarely worth it:
 //!
-//! - Headings are plain bold paragraphs sized from the theme, tagged with an
+//! - Headings are paragraphs styled from the theme, tagged with an
 //!   outline level so they show up in Word's navigation pane; no named styles.
 //! - Lists render their marker (`•`, `1.`, `☐`/`☑`) as literal text rather than
 //!   using Word's numbering definitions.
@@ -41,7 +41,9 @@ use docx_rs::{
 use krilla::color::rgb;
 
 use crate::{
+    Limits, Output, Warning,
     layout::distribute_columns,
+    limits::check_document,
     model::{Block, Cell, Chrome, Document, Inline, SectionContent, Table},
     theme::{Align, Palette, Theme, VerticalAlign},
 };
@@ -98,53 +100,40 @@ fn char_advance(ch: char, mono: bool) -> f32 {
 /// [`Document::resolve_sections`](crate::model::Document::resolve_sections)
 /// yourself).
 pub fn to_docx(document: &Document) -> io::Result<Vec<u8>> {
+    Ok(to_docx_with_limits(document, &Limits::default())?.bytes)
+}
+
+/// Export with explicit model and writing-field budgets. As in [`to_docx`],
+/// the caller is responsible for resolving section references.
+pub fn to_docx_with_limits(document: &Document, limits: &Limits) -> io::Result<Output> {
+    check_document(document, *limits).map_err(io::Error::other)?;
+    encode(document, limits)
+}
+
+pub(crate) fn encode(document: &Document, limits: &Limits) -> io::Result<Output> {
+    let mut writer = Writer::new(limits);
     let mut buffer = Cursor::new(Vec::new());
-    build_docx(document)
+    writer
+        .build_docx(document)
         .build()
         .pack(&mut buffer)
         .map_err(io::Error::other)?;
-    Ok(buffer.into_inner())
+    Ok(Output {
+        bytes: buffer.into_inner(),
+        warnings: writer.warnings,
+    })
 }
 
-/// Assemble the `docx-rs` document from our model.
-fn build_docx(document: &Document) -> Docx {
-    let theme = &document.theme;
-    let page = &theme.page;
-    let mut docx = Docx::new()
-        // Match the theme's page geometry (A4 by default) so tables and chrome
-        // sized to the theme's content width fit the page. Without this, Word
-        // falls back to its own default margins, which are wider than the
-        // theme's, leaving full-width tables overflowing the text area.
-        .page_size(twips(page.width), twips(page.height))
-        .page_margin(
-            PageMargin::new()
-                .top(twips(page.margin_y) as i32)
-                .bottom(twips(page.margin_y) as i32)
-                .left(twips(page.margin_x) as i32)
-                .right(twips(page.margin_x) as i32)
-                // The header/footer sit inside the top/bottom margins, offset
-                // from the content edge; clamp so they never cross the page edge.
-                .header(twips((page.margin_y - page.header_offset).max(0.0)) as i32)
-                .footer(twips((page.margin_y - page.footer_offset).max(0.0)) as i32),
-        );
-
-    if let Some(table) = chrome_row(&document.header, theme) {
-        docx = docx.header(Header::new().add_table(table));
-    }
-    if let Some(table) = chrome_row(&document.footer, theme) {
-        docx = docx.footer(Footer::new().add_table(table));
-    }
-
-    for block in &document.blocks {
-        docx = append_block(docx, block, theme);
-    }
-    docx
+struct Writer {
+    max_fill_chars: usize,
+    fill_remaining: usize,
+    warnings: std::collections::BTreeSet<Warning>,
 }
 
 /// A destination that accepts the paragraphs and tables a block translates to.
 ///
 /// Both the top-level [`Docx`] and a [`TableCell`] (used for callout boxes) can
-/// receive block content, so [`append_block`] is generic over this trait rather
+/// receive block content, so `append_blocks` is generic over this trait rather
 /// than duplicated for each.
 trait BlockSink: Sized {
     fn push_paragraph(self, paragraph: Paragraph) -> Self;
@@ -169,209 +158,412 @@ impl BlockSink for TableCell {
     }
 }
 
-/// Translate one block and append it to `sink`.
-fn append_block<S: BlockSink>(sink: S, block: &Block, theme: &Theme) -> S {
-    let palette = &theme.palette;
-    match block {
-        Block::Paginated { block, .. } => append_block(sink, block, theme),
-        Block::Heading { level, content, .. } => {
-            sink.push_paragraph(heading_paragraph(content, *level, theme))
+impl Writer {
+    fn new(limits: &Limits) -> Self {
+        Self {
+            max_fill_chars: limits.max_fill_chars,
+            fill_remaining: limits.max_text_bytes,
+            warnings: Default::default(),
         }
-        Block::Paragraph(inlines) => sink.push_paragraph(
-            text_paragraph(inlines, theme.font_size.body, false, false, palette)
-                .line_spacing(block_spacing(theme)),
-        ),
-        Block::Table(table) => sink.push_table(build_table(table, theme)),
-        Block::TaskList(items) => items.iter().fold(sink, |sink, item| {
-            let marker = if item.checked {
-                "\u{2611} "
-            } else {
-                "\u{2610} "
-            };
-            sink.push_paragraph(list_paragraph(
-                marker,
-                &item.content,
-                theme.list.task_gap,
-                theme,
-            ))
-        }),
-        Block::BulletList(items) => items.iter().fold(sink, |sink, item| {
-            sink.push_paragraph(list_paragraph(
-                "\u{2022} ",
-                item,
-                theme.list.bullet_gap,
-                theme,
-            ))
-        }),
-        Block::OrderedList { marker, items } => {
-            items.iter().enumerate().fold(sink, |sink, (i, item)| {
-                let label = format!("{} ", marker.label(i + 1));
-                sink.push_paragraph(list_paragraph(&label, item, theme.list.bullet_gap, theme))
-            })
-        }
-        Block::Box { style, content } => {
-            // A callout becomes a single-cell shaded table holding the child
-            // blocks. Build the cell by folding the children into it, then wrap.
-            let cell = content.iter().fold(
-                TableCell::new().shading(fill(style.background)),
-                |cell, child| append_block(cell, child, theme),
+    }
+
+    /// Assemble the `docx-rs` document from our model.
+    fn build_docx(&mut self, document: &Document) -> Docx {
+        let theme = &document.theme;
+        let page = &theme.page;
+        let bottom = page.margin_bottom.unwrap_or(page.margin_y);
+        let mut docx = Docx::new()
+            // Match the theme's page geometry (A4 by default) so tables and chrome
+            // sized to the theme's content width fit the page. Without this, Word
+            // falls back to its own default margins, which are wider than the
+            // theme's, leaving full-width tables overflowing the text area.
+            .page_size(twips(page.width), twips(page.height))
+            .page_margin(
+                PageMargin::new()
+                    .top(twips(page.margin_y) as i32)
+                    .bottom(twips(bottom) as i32)
+                    .left(twips(page.margin_x) as i32)
+                    .right(twips(page.margin_x) as i32)
+                    // The header/footer sit inside the top/bottom margins, offset
+                    // from the content edge; clamp so they never cross the page edge.
+                    .header(twips((page.margin_y - page.header_offset).max(0.0)) as i32)
+                    .footer(twips((bottom - page.footer_offset).max(0.0)) as i32),
             );
-            let width = content_twips(theme);
-            sink.push_table(
-                DocxTable::without_borders(vec![TableRow::new(vec![cell])])
-                    .width(width, WidthType::Dxa),
-            )
+
+        if let Some(table) = self.chrome_row(&document.header, theme) {
+            docx = docx.header(Header::new().add_table(table));
         }
-        Block::PageBreak => {
-            sink.push_paragraph(Paragraph::new().add_run(Run::new().add_break(BreakType::Page)))
+        if let Some(table) = self.chrome_row(&document.footer, theme) {
+            docx = docx.footer(Footer::new().add_table(table));
         }
-        // An empty paragraph of the requested exact height stands in for the spacer.
-        Block::Spacer(height) => sink.push_paragraph(
-            Paragraph::new().line_spacing(
-                LineSpacing::new()
-                    .line_rule(LineSpacingType::Exact)
-                    .line(twips(*height) as i32),
-            ),
-        ),
+
+        self.append_blocks(docx, &document.blocks, theme, 0)
     }
-}
 
-/// A heading: a bold paragraph sized from the theme, tagged with an outline
-/// level (0-based) so Word lists it in the navigation pane.
-fn heading_paragraph(content: &[Inline], level: u8, theme: &Theme) -> Paragraph {
-    let outline = usize::from(level.saturating_sub(1)).min(8);
-    let level = level.max(1);
-    let size = theme.font_size.heading(level);
-    let spacing = &theme.spacing;
-    let line_spacing = line_spacing(theme)
-        .before(twips(spacing.heading_above.level(level)))
-        .after(twips(spacing.heading_below.level(level)));
-    content.iter().fold(
-        Paragraph::new()
-            .outline_lvl(outline)
-            .line_spacing(line_spacing),
-        |p, inline| p.add_run(build_run(inline, size, true, false, &theme.palette)),
-    )
-}
+    /// Traverse columns and flattened boxes iteratively. Each styled box
+    /// adds a nested table, which docx-rs also builds and serializes recursively.
+    fn append_blocks<S: BlockSink>(
+        &mut self,
+        mut sink: S,
+        blocks: &[Block],
+        theme: &Theme,
+        depth: usize,
+    ) -> S {
+        const MAX_TABLE_DEPTH: usize = 8;
+        let palette = &theme.palette;
+        let mut pending: Vec<_> = blocks.iter().rev().collect();
+        while let Some(block) = pending.pop() {
+            sink = match block {
+                Block::Paginated { block, .. } => {
+                    pending.push(block);
+                    continue;
+                }
+                Block::Columns { columns, .. } => {
+                    pending.extend(columns.iter().flatten().rev());
+                    continue;
+                }
+                Block::Box { content, .. } if depth >= MAX_TABLE_DEPTH => {
+                    self.warnings.insert(Warning::BoxFlattened);
+                    pending.extend(content.iter().rev());
+                    continue;
+                }
+                Block::Heading { level, content, .. } => {
+                    sink.push_paragraph(self.heading_paragraph(content, *level, theme))
+                }
+                Block::Paragraph(inlines) => sink.push_paragraph(
+                    self.text_paragraph(inlines, theme.font_size.body, false, false, palette)
+                        .line_spacing(block_spacing(theme)),
+                ),
+                Block::Table(table) => sink.push_table(self.build_table(table, theme)),
+                Block::TaskList(items) => items.iter().fold(sink, |sink, item| {
+                    let marker = if item.checked {
+                        "\u{2611} "
+                    } else {
+                        "\u{2610} "
+                    };
+                    sink.push_paragraph(self.list_paragraph(
+                        marker,
+                        &item.content,
+                        theme.list.task_gap,
+                        theme,
+                    ))
+                }),
+                Block::BulletList(items) => items.iter().fold(sink, |sink, item| {
+                    sink.push_paragraph(self.list_paragraph(
+                        "\u{2022} ",
+                        item,
+                        theme.list.bullet_gap,
+                        theme,
+                    ))
+                }),
+                Block::OrderedList { marker, items } => {
+                    items.iter().enumerate().fold(sink, |sink, (i, item)| {
+                        let label = format!("{} ", marker.label(i + 1));
+                        sink.push_paragraph(self.list_paragraph(
+                            &label,
+                            item,
+                            theme.list.bullet_gap,
+                            theme,
+                        ))
+                    })
+                }
+                Block::Box { style, content } => {
+                    let cell = TableCell::new().shading(fill(style.background));
+                    let cell = self.append_blocks(cell, content, theme, depth + 1);
+                    let width = content_twips(theme);
+                    sink.push_table(
+                        DocxTable::without_borders(vec![TableRow::new(vec![cell])])
+                            .width(width, WidthType::Dxa),
+                    )
+                }
+                Block::Rule(_) | Block::VerticalFill => sink,
+                Block::Display {
+                    content,
+                    style,
+                    level,
+                } => {
+                    let (size, bold, align) = style.resolve(theme);
+                    let mut p = self
+                        .text_paragraph(content, size, bold, false, palette)
+                        .align(alignment(align));
+                    if let Some(level) = level {
+                        p = p.outline_lvl(usize::from(level.saturating_sub(1)).min(8));
+                    }
+                    sink.push_paragraph(p)
+                }
+                Block::PageBreak => sink.push_paragraph(
+                    Paragraph::new().add_run(Run::new().add_break(BreakType::Page)),
+                ),
+                // An empty paragraph of the requested exact height stands in for the spacer.
+                Block::Spacer(height) => sink.push_paragraph(
+                    Paragraph::new().line_spacing(
+                        LineSpacing::new()
+                            .line_rule(LineSpacingType::Exact)
+                            .line(twips(*height) as i32),
+                    ),
+                ),
+            };
+        }
+        sink
+    }
 
-/// A plain paragraph of inline runs at the given size, with an optional bold or
-/// italic base emphasis applied to every run.
-fn text_paragraph(
-    inlines: &[Inline],
-    size: f32,
-    bold: bool,
-    italic: bool,
-    palette: &Palette,
-) -> Paragraph {
-    inlines.iter().fold(Paragraph::new(), |p, inline| {
-        p.add_run(build_run(inline, size, bold, italic, palette))
-    })
-}
-
-/// A list item: a literal marker run followed by the item's inline runs, with
-/// `gap` of vertical space after it and a hanging indent so wrapped lines align
-/// past the marker.
-fn list_paragraph(marker: &str, inlines: &[Inline], gap: f32, theme: &Theme) -> Paragraph {
-    let size = theme.font_size.body;
-    let indent = twips(theme.list.bullet_indent) as i32;
-    let start = Paragraph::new()
-        .line_spacing(line_spacing(theme).after(twips(gap)))
-        .indent(
-            Some(indent),
-            Some(SpecialIndentType::Hanging(indent)),
-            None,
-            None,
+    /// A heading uses the theme’s size and weight and carries an outline
+    /// level (0-based) so Word lists it in the navigation pane.
+    fn heading_paragraph(&mut self, content: &[Inline], level: u8, theme: &Theme) -> Paragraph {
+        let outline = usize::from(level.saturating_sub(1)).min(8);
+        let level = level.max(1);
+        let size = theme.font_size.heading(level);
+        let bold = theme.heading(level).bold;
+        let spacing = &theme.spacing;
+        let line_spacing = line_spacing(theme)
+            .before(twips(spacing.heading_above.level(level)))
+            .after(twips(spacing.heading_below.level(level)));
+        content.iter().fold(
+            Paragraph::new()
+                .outline_lvl(outline)
+                .line_spacing(line_spacing),
+            |p, inline| p.add_run(self.build_run(inline, size, bold, false, &theme.palette)),
         )
-        .add_run(Run::new().add_text(marker).size(half_points(size)));
-    inlines.iter().fold(start, |p, inline| {
-        p.add_run(build_run(inline, size, false, false, &theme.palette))
-    })
-}
+    }
 
-/// Build a run from an inline, merging the run's own emphasis with the base
-/// emphasis of its context (e.g. a heading makes every run bold). An inline
-/// fill-in becomes an underscore run to write on, as long as the fill-in.
-fn build_run(
-    inline: &Inline,
-    size: f32,
-    base_bold: bool,
-    base_italic: bool,
-    palette: &Palette,
-) -> Run {
-    let text = match inline.fill_in {
-        Some(width) => {
-            let count = (width / (UNDERSCORE_ADVANCE * size)).round().max(1.0);
-            "_".repeat(count as usize)
+    /// A plain paragraph of inline runs at the given size, with an optional bold or
+    /// italic base emphasis applied to every run.
+    fn text_paragraph(
+        &mut self,
+        inlines: &[Inline],
+        size: f32,
+        bold: bool,
+        italic: bool,
+        palette: &Palette,
+    ) -> Paragraph {
+        inlines.iter().fold(Paragraph::new(), |p, inline| {
+            p.add_run(self.build_run(inline, size, bold, italic, palette))
+        })
+    }
+
+    /// A list item: a literal marker run followed by the item's inline runs, with
+    /// `gap` of vertical space after it and a hanging indent so wrapped lines align
+    /// past the marker.
+    fn list_paragraph(
+        &mut self,
+        marker: &str,
+        inlines: &[Inline],
+        gap: f32,
+        theme: &Theme,
+    ) -> Paragraph {
+        let size = theme.font_size.body;
+        let indent = twips(theme.list.bullet_indent) as i32;
+        let start = Paragraph::new()
+            .line_spacing(line_spacing(theme).after(twips(gap)))
+            .indent(
+                Some(indent),
+                Some(SpecialIndentType::Hanging(indent)),
+                None,
+                None,
+            )
+            .add_run(Run::new().add_text(marker).size(half_points(size)));
+        inlines.iter().fold(start, |p, inline| {
+            p.add_run(self.build_run(inline, size, false, false, &theme.palette))
+        })
+    }
+
+    /// Build a run from an inline, merging the run's own emphasis with the base
+    /// emphasis of its context (e.g. a heading makes every run bold). An inline
+    /// fill-in becomes an underscore run to write on, as long as the fill-in.
+    fn build_run(
+        &mut self,
+        inline: &Inline,
+        size: f32,
+        base_bold: bool,
+        base_italic: bool,
+        palette: &Palette,
+    ) -> Run {
+        let text = match inline.fill_in {
+            Some(width) => {
+                let count = (width / (UNDERSCORE_ADVANCE * size)).round().max(1.0);
+                // A width or a tiny font size can otherwise request gigabytes
+                // of underscores for a single writing field.
+                let requested = count as usize;
+                let allowed = requested.min(self.max_fill_chars).min(self.fill_remaining);
+                if allowed < requested {
+                    self.warnings.insert(Warning::FillInConstrained);
+                }
+                self.fill_remaining -= allowed;
+                "_".repeat(allowed)
+            }
+            None => inline.text.clone(),
+        };
+        let mut run = Run::new().add_text(text).size(half_points(size));
+        if inline.bold || base_bold {
+            run = run.bold();
         }
-        None => inline.text.clone(),
-    };
-    let mut run = Run::new().add_text(text).size(half_points(size));
-    if inline.bold || base_bold {
-        run = run.bold();
-    }
-    if inline.italic || base_italic {
-        run = run.italic();
-    }
-    if inline.mono {
-        run = run.fonts(RunFonts::new().ascii(MONO_FONT).hi_ansi(MONO_FONT));
-    }
-    if let Some(color) = inline.color {
-        run = run.color(hex(color.resolve(palette)));
-    }
-    run
-}
-
-/// Build a Word table from a model table, keeping per-column alignment and
-/// zebra striping. Rows are padded to a rectangle so every row has the same
-/// number of cells.
-fn build_table(table: &Table, theme: &Theme) -> DocxTable {
-    let style = &table.style;
-    let palette = &theme.palette;
-    let columns = table.columns().max(1);
-    let size = style.font_size.unwrap_or(theme.font_size.body);
-    let widths: Vec<usize> = column_widths(table, columns, size, theme)
-        .into_iter()
-        .map(|w| twips(w) as usize)
-        .collect();
-
-    let mut rows = Vec::new();
-    if table.has_header() {
-        rows.push(build_row(
-            &table.headers,
-            &widths,
-            style,
-            size,
-            palette,
-            true,
-            false,
-        ));
-    }
-    for (index, row) in table.rows.iter().enumerate() {
-        let striped = style.striped && index % 2 == 1;
-        rows.push(build_row(
-            row, &widths, style, size, palette, false, striped,
-        ));
+        if inline.italic || base_italic {
+            run = run.italic();
+        }
+        if inline.mono {
+            run = run.fonts(RunFonts::new().ascii(MONO_FONT).hi_ansi(MONO_FONT));
+        }
+        if let Some(color) = inline.color {
+            run = run.color(hex(color.resolve(palette)));
+        }
+        run
     }
 
-    // No borders: the zebra striping already delineates the rows, matching the
-    // PDF renderer's borderless look. The computed widths go into the grid and
-    // a fixed layout: left to autofit, Word spreads many columns evenly and
-    // LibreOffice squeezes them, and a wide text column ends up a few
-    // characters across.
-    let inset_x = twips(theme.table.inset_x) as usize;
-    let inset_y = twips(theme.table.inset_y) as usize;
-    DocxTable::without_borders(rows)
-        .set_grid(widths.clone())
-        .layout(TableLayoutType::Fixed)
-        .margins(TableCellMargins::new().margin(inset_y, inset_x, inset_y, inset_x))
-        .width(widths.iter().sum(), WidthType::Dxa)
+    /// Build a Word table from a model table, keeping per-column alignment and
+    /// zebra striping. Rows are padded to a rectangle so every row has the same
+    /// number of cells.
+    fn build_table(&mut self, table: &Table, theme: &Theme) -> DocxTable {
+        let palette = &theme.palette;
+        let style = &table.style;
+        let columns = table.columns().max(1);
+        let size = style.font_size.unwrap_or(theme.font_size.body);
+        let widths: Vec<usize> = column_widths(table, columns, size, theme)
+            .into_iter()
+            .map(|w| twips(w) as usize)
+            .collect();
+
+        let mut rows = Vec::new();
+        if table.has_header() {
+            rows.push(self.build_row(&table.headers, &widths, style, size, palette, None));
+        }
+        for (index, row) in table.rows.iter().enumerate() {
+            rows.push(self.build_row(row, &widths, style, size, palette, Some(index)));
+        }
+
+        // No borders: the zebra striping already delineates the rows, matching the
+        // PDF renderer's borderless look. The computed widths go into the grid and
+        // a fixed layout: left to autofit, Word spreads many columns evenly and
+        // LibreOffice squeezes them, and a wide text column ends up a few
+        // characters across.
+        let inset_x = twips(theme.table.inset_x) as usize;
+        let inset_y = twips(theme.table.inset_y) as usize;
+        DocxTable::without_borders(rows)
+            .set_grid(widths.clone())
+            .layout(TableLayoutType::Fixed)
+            .margins(TableCellMargins::new().margin(inset_y, inset_x, inset_y, inset_x))
+            .width(widths.iter().sum(), WidthType::Dxa)
+    }
+
+    /// Build one table row with the given column widths (in twips).
+    fn build_row(
+        &mut self,
+        cells: &[Cell],
+        widths: &[usize],
+        style: &crate::theme::TableStyle,
+        size: f32,
+        palette: &Palette,
+        body_index: Option<usize>,
+    ) -> TableRow {
+        let header = body_index.is_none();
+        let striped = style.striped && body_index.is_some_and(|i| i % 2 == 1);
+        let base_italic = header && style.header_italic;
+        let docx_cells = widths
+            .iter()
+            .enumerate()
+            .map(|(column, &width)| {
+                let align = style.align.get(column).copied().unwrap_or(Align::Left);
+                let paragraph = self.cell_paragraph(
+                    cells.get(column),
+                    align,
+                    size,
+                    header,
+                    base_italic,
+                    palette,
+                );
+                let mut cell = TableCell::new()
+                    .add_paragraph(paragraph)
+                    .width(width, WidthType::Dxa)
+                    .vertical_align(vertical_alignment(style.valign));
+                if striped {
+                    cell = cell.shading(fill(palette.highlight));
+                }
+                cell
+            })
+            .collect();
+        TableRow::new(docx_cells)
+    }
+
+    /// The paragraph for a single cell. Missing/blank cells are empty; a fill-in
+    /// cell becomes an underscore run to write on.
+    fn cell_paragraph(
+        &mut self,
+        cell: Option<&Cell>,
+        align: Align,
+        size: f32,
+        base_bold: bool,
+        base_italic: bool,
+        palette: &Palette,
+    ) -> Paragraph {
+        let paragraph = Paragraph::new().align(alignment(align));
+        match cell {
+            Some(Cell::Text(inlines)) => inlines.iter().fold(paragraph, |p, inline| {
+                p.add_run(self.build_run(inline, size, base_bold, base_italic, palette))
+            }),
+            Some(Cell::Checkbox(checked)) => paragraph.align(AlignmentType::Center).add_run(
+                Run::new()
+                    .add_text(if *checked { "[x]" } else { "[ ]" })
+                    .size(half_points(size)),
+            ),
+            Some(Cell::FillIn) => {
+                paragraph.add_run(Run::new().add_text(FILL_IN_CELL).size(half_points(size)))
+            }
+            _ => paragraph,
+        }
+    }
+
+    /// A borderless three-column table (left / center / right) representing one row
+    /// of page chrome, or `None` when the chrome is empty.
+    fn chrome_row(&mut self, chrome: &Chrome, theme: &Theme) -> Option<DocxTable> {
+        if chrome.left.is_none() && chrome.center.is_none() && chrome.right.is_none() {
+            return None;
+        }
+        let mut cell = |content: &Option<SectionContent>, align| {
+            let paragraph = Paragraph::new().align(align);
+            let paragraph = match content {
+                Some(content) => self
+                    .section_runs(content, theme)
+                    .into_iter()
+                    .fold(paragraph, Paragraph::add_run),
+                None => paragraph,
+            };
+            TableCell::new().add_paragraph(paragraph)
+        };
+        let row = TableRow::new(vec![
+            cell(&chrome.left, AlignmentType::Left),
+            cell(&chrome.center, AlignmentType::Center),
+            cell(&chrome.right, AlignmentType::Right),
+        ]);
+        Some(DocxTable::without_borders(vec![row]).width(content_twips(theme), WidthType::Dxa))
+    }
+
+    /// Translate one chrome section into runs. A page counter becomes a `PAGE` and
+    /// `NUMPAGES` field pair rather than the model's `(page, total)` closure.
+    fn section_runs(&mut self, content: &SectionContent, theme: &Theme) -> Vec<Run> {
+        let size = theme.font_size.chrome;
+        let palette = &theme.palette;
+        match content {
+            SectionContent::Text(text) => {
+                vec![Run::new().add_text(text.clone()).size(half_points(size))]
+            }
+            SectionContent::Spans(spans) => spans
+                .iter()
+                .map(|inline| self.build_run(inline, size, false, false, palette))
+                .collect(),
+            SectionContent::PageCounter(_) => vec![
+                field_run(InstrText::PAGE(InstrPAGE::new()), size),
+                Run::new().add_text(" / ").size(half_points(size)),
+                field_run(InstrText::NUMPAGES(InstrNUMPAGES::new()), size),
+            ],
+        }
+    }
 }
 
 /// The column widths in points, by the sizing model the PDF layout uses, fed
 /// with content widths estimated from character counts.
 fn column_widths(table: &Table, columns: usize, size: f32, theme: &Theme) -> Vec<f32> {
+    let has_header = table.has_header();
     let metrics: Vec<(f32, f32)> = (0..columns)
-        .map(|column| column_metrics(table, column, size))
+        .map(|column| column_metrics(table, column, size, has_header))
         .collect();
     distribute_columns(
         &table.style.columns,
@@ -385,7 +577,7 @@ fn column_widths(table: &Table, columns: usize, size: f32, theme: &Theme) -> Vec
 /// The estimated `(min, natural)` content widths of a column across header
 /// and body, in points: the widest unbreakable word and the widest unwrapped
 /// line, the same measures the PDF layout takes with real font metrics.
-fn column_metrics(table: &Table, column: usize, size: f32) -> (f32, f32) {
+fn column_metrics(table: &Table, column: usize, size: f32, has_header: bool) -> (f32, f32) {
     let mut min = 0.0_f32;
     let mut natural = 0.0_f32;
     let mut consider = |cell: &Cell| {
@@ -395,14 +587,13 @@ fn column_metrics(table: &Table, column: usize, size: f32) -> (f32, f32) {
                 let w = FILL_IN_CELL.len() as f32 * UNDERSCORE_ADVANCE * size;
                 (w, w)
             }
+            Cell::Checkbox(_) => (size, size),
             Cell::Blank | Cell::Spacer(_) => (0.0, 0.0),
         };
         min = min.max(cell_min);
         natural = natural.max(cell_natural);
     };
-    if table.has_header()
-        && let Some(cell) = table.headers.get(column)
-    {
+    if has_header && let Some(cell) = table.headers.get(column) {
         consider(cell);
     }
     for row in &table.rows {
@@ -456,104 +647,6 @@ fn estimate_widths(inlines: &[Inline], size: f32) -> (f32, f32) {
         0.0
     };
     (min, (natural.max(line) * WIDTH_SAFETY).max(min))
-}
-
-/// Build one table row with the given column widths (in twips).
-fn build_row(
-    cells: &[Cell],
-    widths: &[usize],
-    style: &crate::theme::TableStyle,
-    size: f32,
-    palette: &Palette,
-    header: bool,
-    striped: bool,
-) -> TableRow {
-    let base_italic = header && style.header_italic;
-    let docx_cells = widths
-        .iter()
-        .enumerate()
-        .map(|(column, &width)| {
-            let align = style.align.get(column).copied().unwrap_or(Align::Left);
-            let paragraph =
-                cell_paragraph(cells.get(column), align, size, header, base_italic, palette);
-            let mut cell = TableCell::new()
-                .add_paragraph(paragraph)
-                .width(width, WidthType::Dxa)
-                .vertical_align(vertical_alignment(style.valign));
-            if striped {
-                cell = cell.shading(fill(palette.highlight));
-            }
-            cell
-        })
-        .collect();
-    TableRow::new(docx_cells)
-}
-
-/// The paragraph for a single cell. Missing/blank cells are empty; a fill-in
-/// cell becomes an underscore run to write on.
-fn cell_paragraph(
-    cell: Option<&Cell>,
-    align: Align,
-    size: f32,
-    base_bold: bool,
-    base_italic: bool,
-    palette: &Palette,
-) -> Paragraph {
-    let paragraph = Paragraph::new().align(alignment(align));
-    match cell {
-        Some(Cell::Text(inlines)) => inlines.iter().fold(paragraph, |p, inline| {
-            p.add_run(build_run(inline, size, base_bold, base_italic, palette))
-        }),
-        Some(Cell::FillIn) => {
-            paragraph.add_run(Run::new().add_text(FILL_IN_CELL).size(half_points(size)))
-        }
-        _ => paragraph,
-    }
-}
-
-/// A borderless three-column table (left / center / right) representing one row
-/// of page chrome, or `None` when the chrome is empty.
-fn chrome_row(chrome: &Chrome, theme: &Theme) -> Option<DocxTable> {
-    if chrome.left.is_none() && chrome.center.is_none() && chrome.right.is_none() {
-        return None;
-    }
-    let cell = |content: &Option<SectionContent>, align| {
-        let paragraph = Paragraph::new().align(align);
-        let paragraph = match content {
-            Some(content) => section_runs(content, theme)
-                .into_iter()
-                .fold(paragraph, Paragraph::add_run),
-            None => paragraph,
-        };
-        TableCell::new().add_paragraph(paragraph)
-    };
-    let row = TableRow::new(vec![
-        cell(&chrome.left, AlignmentType::Left),
-        cell(&chrome.center, AlignmentType::Center),
-        cell(&chrome.right, AlignmentType::Right),
-    ]);
-    Some(DocxTable::without_borders(vec![row]).width(content_twips(theme), WidthType::Dxa))
-}
-
-/// Translate one chrome section into runs. A page counter becomes a `PAGE` and
-/// `NUMPAGES` field pair rather than the model's `(page, total)` closure.
-fn section_runs(content: &SectionContent, theme: &Theme) -> Vec<Run> {
-    let size = theme.font_size.chrome;
-    let palette = &theme.palette;
-    match content {
-        SectionContent::Text(text) => {
-            vec![Run::new().add_text(text.clone()).size(half_points(size))]
-        }
-        SectionContent::Spans(spans) => spans
-            .iter()
-            .map(|inline| build_run(inline, size, false, false, palette))
-            .collect(),
-        SectionContent::PageCounter(_) => vec![
-            field_run(InstrText::PAGE(InstrPAGE::new()), size),
-            Run::new().add_text(" / ").size(half_points(size)),
-            field_run(InstrText::NUMPAGES(InstrNUMPAGES::new()), size),
-        ],
-    }
 }
 
 /// A run holding a single Word field (e.g. `PAGE`). Word computes the value.
@@ -666,6 +759,41 @@ mod tests {
     }
 
     #[test]
+    fn flattening_deep_boxes_and_columns_keeps_reading_order() {
+        use docx_rs::BuildXML;
+        let mut block = Block::Columns {
+            columns: ["Alpha", "Beta"]
+                .map(|s| vec![Block::Paragraph(vec![Inline::new(s)])])
+                .into(),
+            gap: 1.,
+        };
+        for _ in 0..32 {
+            block = Block::Box {
+                style: Default::default(),
+                content: vec![block],
+            };
+        }
+        let mut doc = Textris::new();
+        doc.push_block(block).paragraph("Gamma");
+        let mut writer = Writer::new(&Limits::default());
+        let xml = writer.build_docx(doc.document()).document.build();
+        let xml = String::from_utf8(xml).unwrap();
+        let positions = ["Alpha", "Beta", "Gamma"].map(|word| {
+            assert_eq!(xml.matches(word).count(), 1);
+            xml.find(word).unwrap()
+        });
+        assert!(positions.is_sorted());
+        assert!(writer.warnings.contains(&Warning::BoxFlattened));
+    }
+
+    #[test]
+    fn extreme_fill_in_width_still_exports() {
+        let mut doc = Textris::new();
+        doc.paragraph(crate::build::text("Signature ").fill_in(f32::MAX));
+        assert_is_docx(&doc.to_docx().unwrap());
+    }
+
+    #[test]
     fn ordered_list_markers_use_the_model_labels() {
         let mut doc = Textris::new();
         doc.ordered_list_with(ListMarker::LowerAlpha, ["alpha", "beta"]);
@@ -680,7 +808,7 @@ mod tests {
 
     /// The grid column widths of the first table in the document, in twips.
     fn grid_of(doc: &Textris) -> Vec<usize> {
-        let docx = build_docx(doc.document());
+        let docx = Writer::new(&Limits::default()).build_docx(doc.document());
         docx.document
             .children
             .iter()
@@ -748,7 +876,7 @@ mod tests {
         // The layout is fixed and every cell carries its column's width, so
         // Word honors the grid rather than autofitting.
         use docx_rs::BuildXML;
-        let docx = build_docx(doc.document());
+        let docx = Writer::new(&Limits::default()).build_docx(doc.document());
         let table = docx
             .document
             .children
@@ -841,7 +969,13 @@ mod tests {
                 fill_in: Some(width),
                 ..Inline::new("")
             };
-            let run = build_run(&inline, size, false, false, &Palette::default());
+            let run = Writer::new(&Limits::default()).build_run(
+                &inline,
+                size,
+                false,
+                false,
+                &Palette::default(),
+            );
             let texts: Vec<String> = run
                 .children
                 .iter()

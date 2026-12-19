@@ -89,6 +89,8 @@ impl ColumnWidths {
 /// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableStyle {
+    /// Optional per-row and per-column PDF styling.
+    pub format: Option<Box<TableFormat>>,
     /// Treat the first row as a header, rendered in the header style. A header
     /// row is still omitted when its cells are all blank.
     pub header: bool,
@@ -134,6 +136,9 @@ pub struct TableStyle {
     /// taller content. `None` uses the theme's
     /// [`TableMetrics::row_min_height`](super::TableMetrics::row_min_height).
     pub row_min_height: Option<f32>,
+    /// The [`Theme::table_styles`](super::Theme::table_styles) entry this
+    /// style was selected from in Markdown, if any.
+    pub name: Option<String>,
 }
 
 impl TableStyle {
@@ -141,6 +146,7 @@ impl TableStyle {
     /// columns.
     pub fn data() -> Self {
         Self {
+            format: None,
             header: true,
             header_italic: true,
             striped: true,
@@ -150,6 +156,7 @@ impl TableStyle {
             valign: VerticalAlign::Top,
             font_size: None,
             row_min_height: None,
+            name: None,
         }
     }
 
@@ -159,6 +166,7 @@ impl TableStyle {
     /// a blank line to fill in.
     pub fn label() -> Self {
         Self {
+            format: None,
             header: false,
             header_italic: false,
             striped: false,
@@ -168,6 +176,7 @@ impl TableStyle {
             valign: VerticalAlign::Top,
             font_size: None,
             row_min_height: None,
+            name: None,
         }
     }
 }
@@ -226,4 +235,120 @@ impl Default for BoxStyle {
     fn default() -> Self {
         Self::callout()
     }
+}
+
+/// A named style for a heading, paragraph, list or quote, selected in Markdown
+/// with a `{ style = "name" }` attribute line (see
+/// [`Theme::block_styles`](super::Theme::block_styles)). It sets the gaps
+/// around the block, draws rules above and below it, and can restyle the text
+/// of a heading or paragraph.
+///
+/// The parser lowers a styled block into plain blocks, top to bottom: a
+/// spacer for `space_above`, the rule above and the spacer for
+/// `rule_gap_above`, the block, the spacer for `rule_gap_below` and the rule
+/// below, then a spacer for `space_below`. A spacer replaces the theme's gap,
+/// so each gap that is set is exact; a gap left `None` keeps the theme's.
+///
+/// ```
+/// use textris_pdf::{Color, theme::{Align, BlockStyle, Rule, TextStyle}};
+///
+/// // A large title under a thick rule.
+/// let title = BlockStyle {
+///     text: Some(TextStyle::Custom { size: 24.0, bold: true, align: Align::Left }),
+///     rule_above: Some(Rule::solid(2.0, Color::new(0, 0, 0))),
+///     rule_gap_above: Some(20.0),
+///     ..BlockStyle::default()
+/// };
+/// ```
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BlockStyle {
+    /// Set the text of a heading or paragraph in this typography, across the
+    /// full content width. A heading keeps its level in the outline.
+    pub text: Option<super::TextStyle>,
+    /// Drop bold and italic from the text of a heading or paragraph.
+    pub plain: bool,
+    /// The gap above the block.
+    pub space_above: Option<f32>,
+    /// A rule above the block.
+    pub rule_above: Option<Rule>,
+    /// The gap between the rule above and the block.
+    pub rule_gap_above: Option<f32>,
+    /// The gap between the block and the rule below.
+    pub rule_gap_below: Option<f32>,
+    /// A rule below the block.
+    pub rule_below: Option<Rule>,
+    /// The gap below the block.
+    pub space_below: Option<f32>,
+}
+
+/// A decorative rule. Dotted rules use a dash and gap proportional to the stroke.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rule {
+    pub width: f32,
+    pub color: rgb::Color,
+    pub dotted: bool,
+}
+
+impl Rule {
+    pub fn solid(width: f32, color: rgb::Color) -> Self {
+        Self {
+            width,
+            color,
+            dotted: false,
+        }
+    }
+}
+
+/// Borders are painted inside the layout pass as artifacts. For a shared
+/// edge, specify a border on only one of the neighbouring cells.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Borders {
+    pub top: Option<Rule>,
+    pub bottom: Option<Rule>,
+    pub left: Option<Rule>,
+    pub right: Option<Rule>,
+}
+
+/// PDF presentation of a column, independent of its textual content.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CellStyle {
+    pub background: Option<rgb::Color>,
+    pub color: Option<rgb::Color>,
+    pub borders: Borders,
+    pub align: Option<Align>,
+    pub font_size: Option<f32>,
+    pub inset_x: Option<f32>,
+    /// Split a blank field into equally spaced writing boxes.
+    pub subdivisions: Option<(u8, Rule)>,
+    /// A horizontal rule through the center, for blank cells beside a label.
+    pub center_rule: Option<Rule>,
+}
+
+/// Row-wide defaults plus optional individual column treatments.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RowFormat {
+    pub font_size: Option<f32>,
+    pub bold: bool,
+    /// Override the table's default header/body slant.
+    pub italic: Option<bool>,
+    pub valign: Option<VerticalAlign>,
+    pub min_height: Option<f32>,
+    pub inset_y: Option<f32>,
+    pub borders: Borders,
+    pub separators: Option<Rule>,
+    pub cells: Vec<CellStyle>,
+}
+
+/// Optional presentation for forms and ruled tables.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TableFormat {
+    /// Keep explicitly sized and fractional columns independent of cell
+    /// content. Long words wrap within their share. Auto columns still
+    /// measure their content.
+    pub fixed_layout: bool,
+    pub header: RowFormat,
+    pub body: RowFormat,
+    pub inset_x: Option<f32>,
+    /// Stripe the second, fourth, ... body rows instead of the first, third, ...
+    pub stripe_even: bool,
 }

@@ -39,6 +39,8 @@ pub mod build;
 pub mod docx;
 pub mod fonts;
 pub mod layout;
+mod limits;
+pub use limits::{LimitError, Limits, Output, Warning};
 #[cfg(feature = "markdown")]
 pub mod markdown;
 pub mod model;

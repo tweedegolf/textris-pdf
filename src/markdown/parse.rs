@@ -55,8 +55,8 @@
 //!
 //! ## Blocks
 //!
-//! Blocks are separated by blank lines. Lists do not nest; a table row is one
-//! source line.
+//! Blocks are separated by blank lines. By default, blockquotes may nest up to 32 levels.
+//! Lists do not nest. A table row occupies one source line.
 //!
 //! | Syntax | Block |
 //! | --- | --- |
@@ -67,6 +67,7 @@
 //! | `- item` | [`Block::BulletList`] |
 //! | `- [ ]` / `- [x]` | [`Block::TaskList`] |
 //! | `1. item` / `a. item` | [`Block::OrderedList`] (`Decimal` / `LowerAlpha`; a lettered marker is one letter) |
+//! | standalone `---` | page break when [`ParseOptions::thematic_page_breaks`] is enabled |
 //! | `@pagebreak` | [`Block::PageBreak`] |
 //! | `@spacer(20)`, `@spacer(1.5em)` | [`Block::Spacer`] (points; `em` converts via [`em`]) |
 //!
@@ -74,7 +75,8 @@
 //! header row and defaults to [`TableStyle::data`]; per-column alignment comes
 //! from the delimiter row. A table written as rows only (no header, no
 //! delimiter row) defaults to [`TableStyle::label`]. A cell consisting solely
-//! of underscores is a [`Cell::FillIn`]; an empty cell is [`Cell::Blank`].
+//! of underscores is a [`Cell::FillIn`]. An empty cell is [`Cell::Blank`].
+//! A cell containing only `[ ]`, `[x]` or `[X]` is a [`Cell::Checkbox`].
 //!
 //! ## Attribute lines
 //!
@@ -94,7 +96,9 @@
 //! ```
 //!
 //! - `style = "data"` or `"label"` selects [`TableStyle::data`] /
-//!   [`TableStyle::label`] explicitly.
+//!   [`TableStyle::label`] explicitly. Any other name selects that entry of
+//!   [`Theme::table_styles`], recording it in [`TableStyle::name`]; the other
+//!   attributes then override its fields.
 //! - `widths` is a space-separated list per column: `auto`, a bare integer
 //!   ([`ColumnWidth::Fraction`]), or a point value like `120pt`
 //!   ([`ColumnWidth::Absolute`]; `em` also accepted).
@@ -111,10 +115,16 @@
 //! [`ParseOptions::numbered_heading_levels`]; `{ label = "vision" }` sets the
 //! anchor that `[#vision]` resolves against.
 //!
+//! Block styles: `{ style = "name" }` before a heading, paragraph, list or
+//! blockquote selects that entry of [`Theme::block_styles`]. The parser
+//! lowers the block into spacers and rules around it, and a display block
+//! when the style restyles the text (see [`BlockStyle`]). A heading still
+//! takes `numbered` and `label`, a blockquote `background`.
+//!
 //! Box attributes: `{ background = "highlight" }` before a blockquote names a
 //! palette role (`text`, `muted` or `highlight`); only palette roles, no
 //! literal colors. The free [`parse_markdown`] resolves roles against
-//! [`Palette::default`];
+//! [`Palette::default`](crate::theme::Palette::default);
 //! [`Textris::push_markdown`](crate::build::Textris::push_markdown) resolves
 //! them against the document's theme.
 //!
@@ -133,7 +143,7 @@
 //! | `\` + any ASCII punctuation | that literal character |
 //!
 //! Not supported, and a parse error where detectable: links, images, HTML
-//! other than `<br>` and comments, fenced code blocks, thematic breaks and
+//! other than `<br>` and comments, fenced code blocks, other thematic breaks and
 //! setext headings, strikethrough, footnotes, nested lists. Emphasis supports the
 //! exporter's canonical forms (markers hugging non-space text) and errors on
 //! anything unterminated. Stray text that merely *looks* like syntax (a
@@ -167,7 +177,8 @@ use crate::{
         plain_text,
     },
     theme::{
-        Align, BoxStyle, Color, ColumnWidth, ColumnWidths, Palette, TableStyle, VerticalAlign, em,
+        Align, BlockStyle, BoxStyle, Color, ColumnWidth, ColumnWidths, TableStyle, Theme,
+        VerticalAlign, em,
     },
 };
 
@@ -175,6 +186,11 @@ use crate::{
 /// [`Textris::push_markdown`](crate::build::Textris::push_markdown).
 #[derive(Debug, Clone)]
 pub struct ParseOptions {
+    /// Source byte and blockquote depth budgets, checked during parsing.
+    pub limits: crate::Limits,
+    /// Interpret standalone Markdown thematic breaks (`---`) as page breaks.
+    /// Off by default so an accidental underline is still diagnosed.
+    pub thematic_page_breaks: bool,
     /// Heading levels that get `numbered: true` (e.g. `vec![3]` to number the
     /// `###` sections). An explicit `{ numbered = … }` attribute overrides
     /// this per heading. Empty by default.
@@ -189,6 +205,8 @@ pub struct ParseOptions {
 impl Default for ParseOptions {
     fn default() -> Self {
         Self {
+            limits: crate::Limits::default(),
+            thematic_page_breaks: false,
             numbered_heading_levels: Vec::new(),
             fill_in_char_width: em(0.5),
         }
@@ -223,7 +241,8 @@ fn err<T>(line: usize, message: impl Into<String>) -> Result<T> {
 
 /// Parse a dialect string into body blocks.
 ///
-/// Box `background` palette roles resolve against [`Palette::default`]; use
+/// Box `background` palette roles and table `style` names resolve against
+/// [`Theme::default`]; use
 /// [`Textris::push_markdown`](crate::build::Textris::push_markdown) to resolve
 /// them against a document's own theme.
 ///
@@ -231,7 +250,7 @@ fn err<T>(line: usize, message: impl Into<String>) -> Result<T> {
 /// front matter sets document chrome and there is nowhere to put it in a
 /// `Vec<Block>`. Use `push_markdown` for such documents.
 pub fn parse_markdown(source: &str, options: &ParseOptions) -> Result<Vec<Block>> {
-    let (front_matter, blocks, _) = parse_document(source, options, &Palette::default())?;
+    let (front_matter, blocks, _) = parse_document(source, options, &Theme::default())?;
     if front_matter.is_some() {
         return err(
             1,
@@ -279,17 +298,22 @@ fn set_slot(dst: &mut Option<SectionContent>, src: Option<SectionContent>) {
 }
 
 /// Parse a dialect string into optional front matter plus body blocks, using
-/// `palette` to resolve box `background` roles. The builder's `push_markdown`
-/// passes the document theme's palette and applies the front matter; the free
-/// [`parse_markdown`] passes the default palette and rejects front matter.
+/// `theme` to resolve box `background` roles and named table styles. The
+/// builder's `push_markdown` passes the document theme and applies the front
+/// matter; the free [`parse_markdown`] passes the default theme and rejects
+/// front matter.
 ///
 /// The third element pairs with the blocks: the 1-based source line each one
 /// was parsed from.
 pub(crate) fn parse_document(
     source: &str,
     options: &ParseOptions,
-    palette: &Palette,
+    theme: &Theme,
 ) -> Result<(Option<FrontMatter>, Vec<Block>, Vec<usize>)> {
+    if source.len() > options.limits.max_text_bytes {
+        return err(1, "Markdown source exceeds the configured byte limit");
+    }
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let lines: Vec<Line> = source
         .lines()
         .enumerate()
@@ -298,7 +322,11 @@ pub(crate) fn parse_document(
             text,
         })
         .collect();
-    let parser = Parser { options, palette };
+    let parser = Parser {
+        options,
+        theme,
+        quote_depth: 0,
+    };
     let (front_matter, body_start) = parser.front_matter(&lines)?;
     let (blocks, source_lines) = parser.blocks(&lines[body_start..])?.into_iter().unzip();
     Ok((front_matter, blocks, source_lines))
@@ -505,8 +533,8 @@ fn dimension(s: &str) -> Option<f32> {
     } else {
         (s, 1.0)
     };
-    let value: f32 = number.trim().parse().ok()?;
-    (value.is_finite() && value > 0.0).then_some(value * scale)
+    let value = number.trim().parse::<f32>().ok()? * scale;
+    (value.is_finite() && value > 0.0).then_some(value)
 }
 
 /// Split a line into (content, ends-with-hard-break): a hard break is two or
@@ -557,8 +585,9 @@ impl FlowText {
 }
 
 struct Parser<'a> {
+    quote_depth: usize,
     options: &'a ParseOptions,
-    palette: &'a Palette,
+    theme: &'a Theme,
 }
 
 impl Parser<'_> {
@@ -708,13 +737,20 @@ impl Parser<'_> {
             };
 
             let mut attrs = attrs;
+            let mut style = None;
             let mut keep_with_next = false;
             let mut keep_together = false;
-            if classify(lines[i].text) != Kind::Directive
-                && let Some(a) = &mut attrs
-            {
-                keep_with_next = a.bool("keep-with-next")?.unwrap_or(false);
-                keep_together = a.bool("keep-together")?.unwrap_or(false);
+            let kind = classify(lines[i].text);
+            if let Some(a) = &mut attrs {
+                if kind != Kind::Directive {
+                    keep_with_next = a.bool("keep-with-next")?.unwrap_or(false);
+                    keep_together = a.bool("keep-together")?.unwrap_or(false);
+                }
+                if kind != Kind::TableRow
+                    && let Some(name) = a.string("style")?
+                {
+                    style = Some(self.block_style(&name, a.line)?);
+                }
                 if a.entries.is_empty() {
                     attrs = None;
                 }
@@ -723,7 +759,13 @@ impl Parser<'_> {
             // A paragraph that held only comments (or an interpolated value
             // that came out empty) is nothing, not an empty block.
             if !matches!(&block, Block::Paragraph(runs) if runs.is_empty()) {
-                out.push((block.with_pagination(keep_with_next, keep_together), start));
+                let block = block.with_pagination(keep_with_next, keep_together);
+                match style {
+                    Some((style, line)) => {
+                        out.extend(lower(style, block, line)?.into_iter().map(|b| (b, start)))
+                    }
+                    None => out.push((block, start)),
+                }
             }
             i = next;
             if let Some(line) = lines.get(i)
@@ -733,6 +775,27 @@ impl Parser<'_> {
             }
         }
         Ok(out)
+    }
+
+    /// The [`Theme::block_styles`] entry `name`, with the line that named it.
+    fn block_style(&self, name: &str, line: usize) -> Result<(&BlockStyle, usize)> {
+        match self.theme.block_styles.get(name) {
+            Some(style) => Ok((style, line)),
+            None => {
+                let names: Vec<_> = self
+                    .theme
+                    .block_styles
+                    .keys()
+                    .map(|n| format!("`{n}`"))
+                    .collect();
+                let hint = if names.is_empty() {
+                    "the theme defines no block styles".to_owned()
+                } else {
+                    format!("use one of {}", names.join(", "))
+                };
+                err(line, format!("unknown block style `{name}` ({hint})"))
+            }
+        }
     }
 
     /// Parse one block starting at `lines[i]`, returning it and the index of
@@ -753,7 +816,11 @@ impl Parser<'_> {
             }
             Kind::Text => {
                 no_attrs(attrs, "a paragraph")?;
-                self.paragraph(lines, i)
+                if self.options.thematic_page_breaks && line.text.trim() == "---" {
+                    Ok((Block::PageBreak, i + 1))
+                } else {
+                    self.paragraph(lines, i)
+                }
             }
             Kind::Blank | Kind::Attribute => unreachable!("handled by blocks()"),
         }
@@ -805,6 +872,18 @@ impl Parser<'_> {
     /// `> quoted lines` become a box; the stripped content is parsed
     /// recursively with the same rules (and original line numbers).
     fn quote(&self, lines: &[Line], start: usize, attrs: Option<Attrs>) -> Result<(Block, usize)> {
+        // Each layer recurses in parsing and later in layout and export.
+        let max_depth = self.options.limits.depth();
+        if self.quote_depth >= max_depth {
+            return err(
+                lines[start].number,
+                format!("blockquotes may nest at most {max_depth} levels"),
+            );
+        }
+        let nested = Parser {
+            quote_depth: self.quote_depth + 1,
+            ..*self
+        };
         let mut inner = Vec::new();
         let mut i = start;
         while i < lines.len() {
@@ -832,7 +911,7 @@ impl Parser<'_> {
                 style,
                 // Blocks nested in a box are not top-level, so their source
                 // lines go unused: the source map covers top-level blocks only.
-                content: self.blocks(&inner)?.into_iter().map(|(b, _)| b).collect(),
+                content: nested.blocks(&inner)?.into_iter().map(|(b, _)| b).collect(),
             },
             i,
         ))
@@ -840,9 +919,9 @@ impl Parser<'_> {
 
     fn palette_color(&self, role: &str, line: usize) -> Result<Color> {
         match role {
-            "text" => Ok(self.palette.text),
-            "muted" => Ok(self.palette.muted),
-            "highlight" => Ok(self.palette.highlight),
+            "text" => Ok(self.theme.palette.text),
+            "muted" => Ok(self.theme.palette.muted),
+            "highlight" => Ok(self.theme.palette.highlight),
             _ => err(
                 line,
                 format!("unknown palette role `{role}` (use `text`, `muted` or `highlight`)"),
@@ -1027,12 +1106,24 @@ impl Parser<'_> {
                     }
                     TableStyle::label()
                 }
-                other => {
-                    return err(
-                        attrs.line,
-                        format!("unknown table style `{other}` (use `data` or `label`)"),
-                    );
-                }
+                name => match self.theme.table_styles.get(name) {
+                    Some(style) => TableStyle {
+                        name: Some(name.to_owned()),
+                        ..style.clone()
+                    },
+                    None => {
+                        let names: String = ["data", "label"]
+                            .into_iter()
+                            .chain(self.theme.table_styles.keys().map(String::as_str))
+                            .map(|n| format!("`{n}`"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return err(
+                            attrs.line,
+                            format!("unknown table style `{name}` (use one of {names})"),
+                        );
+                    }
+                },
             },
             None if has_header => TableStyle::data(),
             None => TableStyle::label(),
@@ -1084,11 +1175,14 @@ impl Parser<'_> {
         ))
     }
 
-    /// One table cell: empty is blank, all underscores is a fill-in, anything
-    /// else is inline-parsed text.
+    /// Recognize special cells before parsing inline text so escaping the
+    /// opening bracket still produces a literal checkbox marker.
     fn cell(&self, raw: &str, line: usize) -> Result<Cell> {
         if raw.is_empty() {
             return Ok(Cell::Blank);
+        }
+        if matches!(raw, "[ ]" | "[x]" | "[X]") {
+            return Ok(Cell::Checkbox(raw != "[ ]"));
         }
         if raw.chars().all(|c| c == '_') {
             return Ok(Cell::FillIn);
@@ -1360,7 +1454,10 @@ impl Parser<'_> {
                     if tag.starts_with("<br>") || tag.starts_with("<br/>") {
                         // A hard break. Whitespace around it is invisible, as
                         // around any line end.
-                        buf.truncate(buf.trim_end().len());
+                        buf.truncate(
+                            buf.trim_end_matches(|c: char| c != '\n' && c.is_whitespace())
+                                .len(),
+                        );
                         buf.push('\n');
                         i += if tag.starts_with("<br>") { 4 } else { 5 };
                         while chars.get(i).is_some_and(|c| c.is_whitespace()) {
@@ -1424,6 +1521,66 @@ fn no_attrs(attrs: Option<Attrs>, what: &str) -> Result<()> {
         ),
         None => Ok(()),
     }
+}
+
+/// Lower a block with a [`BlockStyle`] into plain blocks: the spacers and
+/// rules around it, and its text as a display block when the style sets one.
+fn lower(style: &BlockStyle, block: Block, line: usize) -> Result<Vec<Block>> {
+    let restyle = |mut content: Vec<Inline>| {
+        if style.plain {
+            for run in &mut content {
+                run.bold = false;
+                run.italic = false;
+            }
+        }
+        content
+    };
+    let block = match block {
+        Block::Heading {
+            level,
+            content,
+            numbered,
+            label,
+        } => match style.text {
+            Some(text) => Block::Display {
+                content: restyle(content),
+                level: Some(level),
+                style: text,
+            },
+            None => Block::Heading {
+                level,
+                content: restyle(content),
+                numbered,
+                label,
+            },
+        },
+        Block::Paragraph(content) => match style.text {
+            Some(text) => Block::Display {
+                content: restyle(content),
+                level: None,
+                style: text,
+            },
+            None => Block::Paragraph(restyle(content)),
+        },
+        other => {
+            if style.text.is_some() || style.plain {
+                return err(
+                    line,
+                    "a style that sets `text` or `plain` applies to headings and paragraphs only",
+                );
+            }
+            other
+        }
+    };
+    let mut out = Vec::new();
+    out.extend(style.space_above.map(Block::Spacer));
+    out.extend(style.rule_above.map(Block::Rule));
+    out.extend(style.rule_gap_above.map(Block::Spacer));
+    out.push(block);
+    out.extend(style.rule_gap_below.map(Block::Spacer));
+    out.extend(style.rule_below.map(Block::Rule));
+    out.extend(style.space_below.map(Block::Spacer));
+    Ok(out)
 }
 
 /// Unwrap a front-matter value: the inner text of a double-quoted string. The
@@ -1825,7 +1982,7 @@ mod tests {
         let Block::Box { style, .. } = &blocks[0] else {
             panic!("{blocks:?}");
         };
-        assert_eq!(style.background, Palette::default().highlight);
+        assert_eq!(style.background, crate::theme::Palette::default().highlight);
 
         let error = parse_err("{ background = \"pink\" }\n> Warning.\n");
         assert!(
@@ -1914,7 +2071,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn excessive_quote_depth_and_overflowing_dimensions_are_errors() {
+        let source = format!("Intro\n\n{} deep", ">".repeat(10_000));
+        let error = parse_err(&source);
+        assert_eq!(error.line, 3);
+        assert!(error.message.contains("blockquote"));
+        assert!(
+            parse_err("{ row-height = \"1e38em\" }\n| x |")
+                .message
+                .contains("row-height")
+        );
+    }
+
     // --- Tables -------------------------------------------------------------
+
+    #[test]
+    fn semantic_form_markers_do_not_conflict_with_tables_or_literals() {
+        let options = ParseOptions {
+            thematic_page_breaks: true,
+            ..Default::default()
+        };
+        let mut doc = Textris::new();
+        let source = "\u{feff}First<br><br>line\n\n---\n\n| Mark | Literal |\n| --- | --- |\n| [X] | \\[x] |\n| [ ] | |";
+        doc.push_markdown(source, &options).unwrap();
+        let blocks = &doc.document().blocks;
+        assert_eq!(plain_text(paragraph_runs(&blocks[0])), "First\n\nline");
+        assert!(matches!(blocks[1], Block::PageBreak));
+        let exported = doc.to_markdown();
+        let parsed = parse(&exported);
+        for t in [table(&blocks[2]), table(parsed.last().unwrap())] {
+            assert!(matches!(t.rows[0][0], Cell::Checkbox(true)));
+            assert_eq!(plain_text(t.rows[0][1].inlines()), "[x]");
+            assert!(matches!(t.rows[1][0], Cell::Checkbox(false)));
+        }
+        assert!(parse_markdown("---", &Default::default()).is_err());
+        assert!(parse_markdown("Underlined\n---", &options).is_err());
+    }
 
     #[test]
     fn header_table_defaults_to_data_style_with_alignment() {
@@ -2315,6 +2508,124 @@ mod tests {
             panic!("{:?}", doc.document().blocks);
         };
         assert_eq!(style.background, Color::new(0x11, 0x22, 0x33));
+    }
+
+    #[test]
+    fn push_markdown_selects_a_named_theme_table_style() {
+        let mut theme = Theme::default();
+        let ledger = TableStyle {
+            striped: false,
+            font_size: Some(7.),
+            ..TableStyle::data()
+        };
+        theme.table_styles.insert("ledger".into(), ledger.clone());
+        let mut doc = Textris::with_theme(theme);
+        doc.push_markdown(
+            "{ style = \"ledger\", widths = \"1 2\" }\n| a | b |\n| - | -: |\n| 1 | 2 |\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let Block::Table(t) = &doc.document().blocks[0] else {
+            panic!("{:?}", doc.document().blocks);
+        };
+        assert_eq!(
+            t.style,
+            TableStyle {
+                name: Some("ledger".into()),
+                columns: ColumnWidths::custom([ColumnWidth::Fraction(1), ColumnWidth::Fraction(2)]),
+                align: vec![Align::Left, Align::Right],
+                ..ledger
+            }
+        );
+    }
+
+    fn styled_theme() -> Theme {
+        let mut theme = Theme::default();
+        theme.block_styles.insert(
+            "title".into(),
+            BlockStyle {
+                text: Some(crate::theme::TextStyle::Custom {
+                    size: 24.,
+                    bold: true,
+                    align: Align::Left,
+                }),
+                plain: true,
+                rule_above: Some(crate::theme::Rule::solid(2., Color::new(0, 0, 0))),
+                rule_gap_above: Some(20.),
+                space_below: Some(30.),
+                ..BlockStyle::default()
+            },
+        );
+        theme.block_styles.insert(
+            "spaced".into(),
+            BlockStyle {
+                space_above: Some(12.),
+                ..BlockStyle::default()
+            },
+        );
+        theme
+    }
+
+    #[test]
+    fn a_block_style_lowers_into_rules_spacers_and_display_text() {
+        let mut doc = Textris::with_theme(styled_theme());
+        doc.push_markdown(
+            "{ style = \"title\" }\n# *Big*\n\n{ style = \"spaced\" }\n- item\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let blocks = &doc.document().blocks;
+        assert!(
+            matches!(
+                blocks.as_slice(),
+                [
+                    Block::Rule(rule),
+                    Block::Spacer(20.),
+                    Block::Display { content, level: Some(1), .. },
+                    Block::Spacer(30.),
+                    Block::Spacer(12.),
+                    Block::BulletList(_),
+                ] if rule.width == 2. && !content[0].italic
+            ),
+            "{blocks:?}"
+        );
+    }
+
+    #[test]
+    fn block_style_errors() {
+        let parse = |source: &str| {
+            Textris::with_theme(styled_theme())
+                .push_markdown(source, &ParseOptions::default())
+                .map(|_| ())
+                .unwrap_err()
+                .message
+        };
+        assert!(
+            parse("{ style = \"nope\" }\nText\n")
+                .contains("unknown block style `nope` (use one of `spaced`, `title`)")
+        );
+        assert!(parse("{ style = \"title\" }\n- item\n").contains("headings and paragraphs only"));
+        assert!(
+            parse("{ style = \"spaced\", numbered }\nText\n")
+                .contains("does not take an attribute line")
+        );
+        assert!(
+            parse_err("{ style = \"spaced\" }\nText\n")
+                .message
+                .contains("the theme defines no block styles")
+        );
+    }
+
+    #[test]
+    fn unknown_table_style_lists_the_available_names() {
+        let error = parse_err("{ style = \"ledger\" }\n| a |\n| - |\n| 1 |\n");
+        assert!(
+            error
+                .message
+                .contains("unknown table style `ledger` (use one of `data`, `label`)"),
+            "{}",
+            error.message
+        );
     }
 
     // --- Front matter --------------------------------------------------------

@@ -12,7 +12,10 @@
 
 mod style;
 
-pub use style::{Align, BoxStyle, ColumnWidth, ColumnWidths, TableStyle, VerticalAlign};
+pub use style::{
+    Align, BlockStyle, Borders, BoxStyle, CellStyle, ColumnWidth, ColumnWidths, RowFormat, Rule,
+    TableFormat, TableStyle, VerticalAlign,
+};
 
 /// The RGB color type used throughout the theme and text APIs, re-exported
 /// from krilla (also available as [`crate::Color`]).
@@ -49,6 +52,8 @@ pub const fn em(value: f32) -> f32 {
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct Theme {
+    /// Per-level heading presentation (levels 1 through 6).
+    pub headings: [HeadingStyle; 6],
     /// Page geometry and margins.
     pub page: PageTheme,
     /// Font sizes for the various text roles.
@@ -57,12 +62,64 @@ pub struct Theme {
     pub spacing: Spacing,
     /// Metrics shared by every table (insets, minimum row height).
     pub table: TableMetrics,
-    /// Checkbox metrics for task lists.
+    /// Checkbox metrics for task lists and table cells.
     pub checkbox: Checkbox,
     /// Bullet- and task-list spacing.
     pub list: ListTheme,
     /// The document color palette.
     pub palette: Palette,
+    /// Named table styles that a Markdown `{ style = "name" }` attribute line
+    /// can select. `data` and `label` are built in and cannot be overridden.
+    pub table_styles: std::collections::BTreeMap<String, TableStyle>,
+    /// Named styles that a Markdown `{ style = "name" }` attribute line can
+    /// select for a heading, paragraph, list or quote.
+    pub block_styles: std::collections::BTreeMap<String, BlockStyle>,
+}
+
+/// Typography of a display paragraph or heading.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TextStyle {
+    /// A standalone paragraph or title.
+    Custom { size: f32, bold: bool, align: Align },
+    /// Reuse a heading's typography, width, spacing and margin rule.
+    Heading(u8),
+}
+
+impl TextStyle {
+    pub(crate) fn resolve(self, theme: &Theme) -> (f32, bool, Align) {
+        match self {
+            Self::Custom { size, bold, align } => (size, bold, align),
+            Self::Heading(level) => (
+                theme.font_size.heading(level),
+                theme.heading(level).bold,
+                Align::Left,
+            ),
+        }
+    }
+}
+
+/// Heading weight, measure and optional margin rule.
+#[derive(Debug, Clone, Copy)]
+pub struct HeadingStyle {
+    pub bold: bool,
+    /// Fraction of the available width.
+    pub width: f32,
+    /// Rule, distance to the left of the text and vertical extension.
+    pub left_rule: Option<(Rule, f32, f32)>,
+}
+impl Default for HeadingStyle {
+    fn default() -> Self {
+        Self {
+            bold: true,
+            width: 1.0,
+            left_rule: None,
+        }
+    }
+}
+impl Theme {
+    pub(crate) fn heading(&self, level: u8) -> HeadingStyle {
+        self.headings[usize::from(level.clamp(1, 6) - 1)]
+    }
 }
 
 /// A4 page geometry and margins, plus the derived content box.
@@ -72,6 +129,15 @@ pub struct PageTheme {
     pub height: f32,
     pub margin_x: f32,
     pub margin_y: f32,
+    /// Override the symmetric vertical margin at the foot of the page.
+    pub margin_bottom: Option<f32>,
+    /// Opt in to explicit line breaks in page chrome. Headers grow down,
+    /// footers grow up, with this baseline distance in points.
+    pub chrome_line_height: Option<f32>,
+    /// Optional advance for an empty line between groups in multiline chrome.
+    pub chrome_blank_height: Option<f32>,
+    /// Optional separate size for the right footer (e.g. page numbers).
+    pub footer_right_size: Option<f32>,
     /// Distance the header baseline sits above the top content edge.
     pub header_offset: f32,
     /// Distance the footer baseline sits below the bottom content edge.
@@ -84,6 +150,10 @@ impl Default for PageTheme {
             width: 595.276,
             height: 841.89,
             margin_x: 1.5 * CM,
+            margin_bottom: None,
+            chrome_line_height: None,
+            chrome_blank_height: None,
+            footer_right_size: None,
             margin_y: 2.5 * CM,
             header_offset: 30.0,
             footer_offset: 30.0,
@@ -114,7 +184,7 @@ impl PageTheme {
 
     /// The y coordinate where body content must stop (bottom margin).
     pub fn content_bottom(&self) -> f32 {
-        self.height - self.margin_y
+        self.height - self.margin_bottom.unwrap_or(self.margin_y)
     }
 }
 
@@ -168,6 +238,13 @@ impl FontSizes {
 /// Vertical spacing between blocks, tuned for a consistent vertical rhythm.
 #[derive(Debug, Clone)]
 pub struct Spacing {
+    /// Measure text from the cap top to the last baseline, excluding
+    /// leading at both edges. Allow room for descenders in the gaps.
+    pub trim_leading: bool,
+    /// Fraction of available width used by paragraphs and lists.
+    pub prose_width: f32,
+    /// Apply heading spacing even between consecutive headings.
+    pub space_adjacent_headings: bool,
     /// Space above a heading, per heading level.
     pub heading_above: HeadingSpacing,
     /// Space below a heading (before its content), per heading level.
@@ -188,6 +265,9 @@ pub struct Spacing {
 impl Default for Spacing {
     fn default() -> Self {
         Self {
+            trim_leading: false,
+            prose_width: 1.0,
+            space_adjacent_headings: false,
             heading_above: HeadingSpacing {
                 h1: em(3.0),
                 h2: em(2.5),
@@ -248,6 +328,9 @@ impl HeadingSpacing {
 /// Metrics shared by every table, regardless of its [`TableStyle`].
 #[derive(Debug, Clone)]
 pub struct TableMetrics {
+    /// Default PDF format, including for tables authored as plain Markdown.
+    /// A table's own [`TableStyle::format`] takes precedence as a whole.
+    pub format: Option<Box<TableFormat>>,
     /// Horizontal padding inside a cell.
     pub inset_x: f32,
     /// Vertical padding inside a cell.
@@ -262,6 +345,7 @@ pub struct TableMetrics {
 impl Default for TableMetrics {
     fn default() -> Self {
         Self {
+            format: None,
             inset_x: em(0.75),
             inset_y: em(0.42),
             row_min_height: em(1.0),
@@ -275,10 +359,32 @@ impl Default for TableMetrics {
 pub struct Checkbox {
     /// Side length of the square.
     pub size: f32,
+    /// Optional side length for empty boxes. Labels still line up.
+    pub unchecked_size: Option<f32>,
+    /// Override both side lengths in table cells.
+    pub table_size: Option<f32>,
+    /// Draw empty boxes with a dotted outline.
+    pub dotted: bool,
     /// Gap between the box and its label.
     pub gap: f32,
     /// Stroke width of the checkmark.
     pub check_width: f32,
+}
+
+impl Checkbox {
+    pub(crate) fn side(&self, checked: bool) -> f32 {
+        if checked {
+            self.size
+        } else {
+            self.unchecked_size.unwrap_or(self.size)
+        }
+    }
+    pub(crate) fn table_side(&self, checked: bool) -> f32 {
+        self.table_size.unwrap_or_else(|| self.side(checked))
+    }
+    pub(crate) fn slot(&self) -> f32 {
+        self.size.max(self.side(false))
+    }
 }
 
 impl Default for Checkbox {
@@ -287,6 +393,9 @@ impl Default for Checkbox {
             size: em(1.0),
             gap: em(0.67),
             check_width: 1.2,
+            unchecked_size: None,
+            table_size: None,
+            dotted: false,
         }
     }
 }

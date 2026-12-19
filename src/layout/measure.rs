@@ -12,11 +12,12 @@ use crate::{
     LimitError,
     limits::charge,
     model::{Block, Inline, plain_text},
-    theme::{Align, BoxStyle, Rule, TextStyle},
+    theme::{Align, BlockStyle, BoxStyle, Rule, TextStyle},
 };
 
 pub(super) struct Measured<'d> {
     pub kind: Kind,
+    pub style: Option<&'d BlockStyle>,
     pub section: bool,
     pub next: bool,
     pub together: bool,
@@ -30,6 +31,10 @@ pub(super) struct Measured<'d> {
 
 pub(super) enum Body<'d> {
     Text(Paragraph),
+    Sheet {
+        body: Flow<'d>,
+        bottom: Flow<'d>,
+    },
     Table(MeasuredTable<'d>),
     List(List),
     Box(&'d BoxStyle, Flow<'d>),
@@ -57,6 +62,28 @@ pub(super) struct Flow<'d> {
     pub trim_bottom: f32,
 }
 
+impl Measured<'_> {
+    pub fn content_height(&self) -> f32 {
+        self.height - self.style.map_or(0., |s| s.above() + s.below())
+    }
+
+    pub fn before(&self) -> Kind {
+        if self.style.is_some_and(|s| s.space_above.is_some()) {
+            Kind::Spacer
+        } else {
+            self.kind
+        }
+    }
+
+    pub fn after(&self) -> Kind {
+        if self.style.is_some_and(|s| s.space_below.is_some()) {
+            Kind::Spacer
+        } else {
+            self.kind
+        }
+    }
+}
+
 impl Engine<'_> {
     pub(super) fn measure<'d>(
         &mut self,
@@ -65,33 +92,53 @@ impl Engine<'_> {
     ) -> Result<Measured<'d>, LimitError> {
         charge(&mut self.remaining.max_items, 1, LimitError::Items)?;
         let (next, together) = block.pagination();
+        let style = block.presentation();
+        let text = style.and_then(|s| s.text);
         let block = block.inner();
-        let (width, width_constrained) = self.block_width(block, available);
+        let (width, width_constrained) = if let Some(TextStyle::Heading(level)) = text {
+            let fraction = self.theme.heading(level).width;
+            (
+                (available * fraction.clamp(0., 1.)).max(1.),
+                !(0.0..=1.0).contains(&fraction),
+            )
+        } else if text.is_some() {
+            (available, false)
+        } else {
+            self.block_width(block, available)
+        };
         let (body, height, start) = match block {
-            Block::Paginated { .. } => unreachable!("unwrapped above"),
+            Block::Sheet { body, bottom } => {
+                let body = self.measure_flow(body, width, false)?;
+                let bottom = self.measure_flow(bottom, width, false)?;
+                let height = body.height + bottom.height;
+                (Body::Sheet { body, bottom }, height, height)
+            }
+            Block::Styled { .. } | Block::Paginated { .. } => unreachable!("unwrapped above"),
             Block::Paragraph(content) => self.measure_text(
                 content,
                 None,
-                TextStyle::Custom {
+                text.unwrap_or(TextStyle::Custom {
                     size: self.theme.font_size.body,
                     bold: false,
                     align: Align::Left,
-                },
+                }),
                 width,
             ),
-            Block::Heading { level, content, .. } => {
-                self.measure_text(content, Some(*level), TextStyle::Heading(*level), width)
-            }
+            Block::Heading { level, content, .. } => self.measure_text(
+                content,
+                Some(*level),
+                text.unwrap_or(TextStyle::Heading(*level)),
+                width,
+            ),
             Block::Display {
                 content,
                 level,
                 style,
             } => self.measure_text(content, *level, *style, width),
-            Block::Table(table) => {
-                let plan = self.measure_table(table, width);
-                let (height, start) = (plan.height, plan.start);
-                (Body::Table(plan), height, start)
-            }
+            Block::Table(table) => self.measure_table(table, width).into_body(),
+            Block::GroupedTable(grouped) => self
+                .measure_banded(grouped.table(), width, grouped.groups())
+                .into_body(),
             Block::TaskList(items) => self.measure_tasks(items, width).into_body(),
             Block::BulletList(items) => self.measure_list(items, None, width).into_body(),
             Block::OrderedList { marker, items } => {
@@ -108,15 +155,18 @@ impl Engine<'_> {
             // These delimit top-level batches and are filtered out of nested flow.
             Block::PageBreak | Block::VerticalFill => (Body::Space, 0., 0.),
         };
+        let above = style.map_or(0., BlockStyle::above);
+        let below = style.map_or(0., BlockStyle::below);
         Ok(Measured {
+            style,
             kind: kind_of(block),
             section: starts_section(block),
             next,
             together,
             width,
             width_constrained,
-            height,
-            start,
+            height: above + height + below,
+            start: above + start + if height == start { below } else { 0. },
             body,
         })
     }
@@ -166,13 +216,13 @@ impl Engine<'_> {
         let mut prev = None;
         for block in nested_blocks(blocks) {
             let child = self.measure(block, width)?;
-            let mut gap = self.gap_before(prev, child.kind);
+            let mut gap = self.gap_before(prev, child.before());
             if optical {
                 gap -= flow.trim_bottom + self.leading_above(block);
                 flow.trim_bottom = self.leading_below(block);
             }
             flow.height += gap + child.height;
-            prev = Some(child.kind);
+            prev = Some(child.after());
             flow.children.push((gap, child));
         }
         flow.height = (flow.height - flow.trim_bottom).max(0.);

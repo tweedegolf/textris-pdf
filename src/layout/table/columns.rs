@@ -232,7 +232,7 @@ impl Engine<'_> {
                 min = min.max(self.theme.checkbox.table_side(*checked) + pad);
                 natural = natural.max(min);
             }
-            let words = self.tokenize(cell.inlines(), style.bold, style.italic, size);
+            let words = self.cell_words(cell, style, column);
             let mut line_width = 0.0;
             let mut glued_width = 0.0;
             let mut first = true;

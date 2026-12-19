@@ -2129,7 +2129,7 @@ fn tag_name(node: &StructNode) -> &'static str {
         StructTag::Div => "Div",
         StructTag::Table => "Table",
         StructTag::TableRow => "TR",
-        StructTag::TableHeaderCell(_) => "TH",
+        StructTag::TableHeaderCell(_) | StructTag::SpanningHeader { .. } => "TH",
         StructTag::TableCell => "TD",
     }
 }

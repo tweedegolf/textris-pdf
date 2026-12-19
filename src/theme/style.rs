@@ -243,11 +243,8 @@ impl Default for BoxStyle {
 /// around the block, draws rules above and below it, and can restyle the text
 /// of a heading or paragraph.
 ///
-/// The parser lowers a styled block into plain blocks, top to bottom: a
-/// spacer for `space_above`, the rule above and the spacer for
-/// `rule_gap_above`, the block, the spacer for `rule_gap_below` and the rule
-/// below, then a spacer for `space_below`. A spacer replaces the theme's gap,
-/// so each gap that is set is exact; a gap left `None` keeps the theme's.
+/// Decorations move with their block. Explicit outer spacing replaces
+/// the usual paragraph or heading gap.
 ///
 /// ```
 /// use textris_pdf::{Color, theme::{Align, BlockStyle, Rule, TextStyle}};
@@ -262,9 +259,13 @@ impl Default for BoxStyle {
 /// ```
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BlockStyle {
-    /// Set the text of a heading or paragraph in this typography, across the
-    /// full content width. A heading keeps its level in the outline.
+    /// Change typography while keeping the semantic level in the outline.
+    /// A heading preset also selects that preset’s width and left rule.
     pub text: Option<super::TextStyle>,
+    /// Display a numbered heading with custom affixes, keeping references numeric.
+    pub numbering: Option<Numbering>,
+    /// Override this heading's title in running headers and footers.
+    pub running_title: Option<String>,
     /// Drop bold and italic from the text of a heading or paragraph.
     pub plain: bool,
     /// The gap above the block.
@@ -279,6 +280,25 @@ pub struct BlockStyle {
     pub rule_below: Option<Rule>,
     /// The gap below the block.
     pub space_below: Option<f32>,
+}
+
+impl BlockStyle {
+    pub(crate) fn above(&self) -> f32 {
+        self.space_above.unwrap_or_default() + self.rule_gap_above.unwrap_or_default()
+    }
+
+    pub(crate) fn below(&self) -> f32 {
+        self.space_below.unwrap_or_default() + self.rule_gap_below.unwrap_or_default()
+    }
+}
+
+/// Presentation of a section number, e.g. `Deel 1` or `B1 - 2.3`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Numbering {
+    pub prefix: String,
+    pub suffix: String,
+    /// Start a new numbering sequence at this heading level.
+    pub restart: bool,
 }
 
 /// A decorative rule. Dotted rules use a dash and gap proportional to the stroke.
@@ -318,6 +338,15 @@ pub struct CellStyle {
     pub align: Option<Align>,
     pub font_size: Option<f32>,
     pub inset_x: Option<f32>,
+    /// Enable one OpenType feature in this column, e.g. `Some(*b"tnum")`
+    /// for tabular figures or `Some(*b"ss09")` for a stylistic set.
+    pub font_feature: Option<[u8; 4]>,
+    /// Raise the numerator and lower the denominator of numeric fractions
+    /// written with a fraction slash (e.g. `17⁄20`). Ordinary slashes stay literal.
+    pub fractions: bool,
+    /// Shorten overflowing text with an ellipsis after this many lines.
+    /// The full value stays available to assistive technology. Zero disables it.
+    pub max_lines: Option<u8>,
     /// Split a blank field into equally spaced writing boxes.
     pub subdivisions: Option<(u8, Rule)>,
     /// A horizontal rule through the center, for blank cells beside a label.
@@ -333,6 +362,9 @@ pub struct RowFormat {
     pub italic: Option<bool>,
     pub valign: Option<VerticalAlign>,
     pub min_height: Option<f32>,
+    /// Exact PDF row height including both insets. Content that cannot fit
+    /// produces a diagnostic in layout and an error when rendering.
+    pub height: Option<f32>,
     pub inset_y: Option<f32>,
     pub borders: Borders,
     pub separators: Option<Rule>,

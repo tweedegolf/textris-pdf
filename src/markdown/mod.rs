@@ -28,4 +28,4 @@ pub use escape::escape_cell;
 pub use escape::{escape, mono, mono_cell};
 pub use export::to_markdown;
 #[cfg(feature = "markdown-parser")]
-pub use parse::{MarkdownParseError, ParseOptions, parse_markdown};
+pub use parse::{MarkdownParseError, ParseOptions, parse_markdown, parse_with_theme};

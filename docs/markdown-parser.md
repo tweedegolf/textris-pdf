@@ -52,11 +52,39 @@ One sharp edge: askama's **default (HTML) escaper must never be used** for
 these templates; HTML escaping corrupts the text and leaves Markdown syntax
 live. The `.md` extension mapping makes the safe escaper the default.
 
+## Assembling a form
+
+Keep layout presets on the theme. Parse template fragments with
+`parse_with_theme` and supply the resulting blocks at a named insertion
+point. References resolve across fragments when the document is built.
+
+```rust
+use textris_pdf::{build::Textris, markdown, model::Block, theme::Theme};
+
+let theme = Theme::default();
+let options = markdown::ParseOptions::default();
+let body = markdown::parse_with_theme("## Inspection", &options, &theme)?;
+let bottom = markdown::parse_with_theme("Signature ______", &options, &theme)?;
+let sheet = Block::Sheet { body, bottom };
+let mut doc = Textris::with_theme(theme);
+doc.push_markdown_with_slots(
+    "@slot(inspection)",
+    &options,
+    [("inspection", vec![sheet])].into(),
+)?;
+```
+
+Place each slot on its own line at the top level, separated from other
+blocks by blank lines. Names use ASCII letters, digits, hyphens and
+underscores. Unknown, repeated or unused slots reject the entire append.
+The source map points each inserted block at its slot line.
+`push_markdown` and fragment parsing reject slots.
+
 ## Deliberately lossy round-trip
 
 `to_markdown` stays GFM-for-display. The parser accepts its output, and a test
 asserts the block structure and text survive; heading numbering, section-ref
 resolution, fill-in widths, ordered-list marker style, table styles beyond
-alignment, box styles, colors, pagination preferences, page breaks and spacers are known-lossy. An
+alignment, box styles, colors, pagination preferences, page breaks and spacers are known-lossy. Sheets export in reading order and grouped headers flatten to one tier. An
 opt-in `to_dialect_markdown` emitting attribute lines would close that gap;
 no consumer needs it today.

@@ -116,7 +116,7 @@ fn section_text(content: &SectionContent) -> Option<String> {
         SectionContent::Spans(spans) => {
             Some(hard_breaks(&render_inlines(spans, InlineContext::Flow)))
         }
-        SectionContent::PageCounter(_) => None,
+        SectionContent::RunningTitle | SectionContent::PageCounter(_) => None,
     }
 }
 
@@ -133,7 +133,8 @@ fn render_blocks(blocks: &[Block]) -> String {
 /// Render one block, or `None` for a block that has no Markdown representation.
 fn render_block(block: &Block) -> Option<String> {
     let markdown = match block {
-        Block::Paginated { block, .. } => return render_block(block),
+        Block::Sheet { body, bottom } => render_blocks(body) + "\n\n" + &render_blocks(bottom),
+        Block::Styled { block, .. } | Block::Paginated { block, .. } => return render_block(block),
         Block::Heading { level, content, .. }
         | Block::Display {
             level: Some(level),
@@ -147,6 +148,7 @@ fn render_block(block: &Block) -> Option<String> {
             content: inlines, ..
         }
         | Block::Paragraph(inlines) => hard_breaks(&render_inlines(inlines, InlineContext::Flow)),
+        Block::GroupedTable(grouped) => render_table(&grouped.flat()),
         Block::Table(table) => render_table(table),
         Block::TaskList(items) => items
             .iter()

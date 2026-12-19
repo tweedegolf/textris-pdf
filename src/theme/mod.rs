@@ -13,8 +13,8 @@
 mod style;
 
 pub use style::{
-    Align, BlockStyle, Borders, BoxStyle, CellStyle, ColumnWidth, ColumnWidths, RowFormat, Rule,
-    TableFormat, TableStyle, VerticalAlign,
+    Align, BlockStyle, Borders, BoxStyle, CellStyle, ColumnWidth, ColumnWidths, Numbering,
+    RowFormat, Rule, TableFormat, TableStyle, VerticalAlign,
 };
 
 /// The RGB color type used throughout the theme and text APIs, re-exported

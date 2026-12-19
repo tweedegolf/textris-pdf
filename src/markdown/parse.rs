@@ -7,7 +7,7 @@
 //! chrome (title, language, headers, footers) in the same file, put it in a
 //! [front-matter block](#front-matter) and use
 //! [`Textris::push_markdown`](crate::build::Textris::push_markdown), which
-//! applies the chrome to the document. The [`Theme`](crate::theme::Theme) and
+//! applies the chrome to the document. The [`Theme`] and
 //! section-number resolution stay on the builder API.
 //!
 //! The parser is **strict**: unknown attribute keys, malformed tables, unknown
@@ -68,6 +68,7 @@
 //! | `- [ ]` / `- [x]` | [`Block::TaskList`] |
 //! | `1. item` / `a. item` | [`Block::OrderedList`] (`Decimal` / `LowerAlpha`; a lettered marker is one letter) |
 //! | standalone `---` | page break when [`ParseOptions::thematic_page_breaks`] is enabled |
+//! | `@slot(name)` | insert prebuilt blocks with `push_markdown_with_slots` |
 //! | `@pagebreak` | [`Block::PageBreak`] |
 //! | `@spacer(20)`, `@spacer(1.5em)` | [`Block::Spacer`] (points; `em` converts via [`em`]) |
 //!
@@ -97,8 +98,9 @@
 //!
 //! - `style = "data"` or `"label"` selects [`TableStyle::data`] /
 //!   [`TableStyle::label`] explicitly. Any other name selects that entry of
-//!   [`Theme::table_styles`], recording it in [`TableStyle::name`]; the other
-//!   attributes then override its fields.
+//!   [`Theme::table_styles`], recording it in [`TableStyle::name`]. A named
+//!   fixed layout with custom widths requires the configured column count
+//!   and header. It locks widths, row height, font size and first-column inset.
 //! - `widths` is a space-separated list per column: `auto`, a bare integer
 //!   ([`ColumnWidth::Fraction`]), or a point value like `120pt`
 //!   ([`ColumnWidth::Absolute`]; `em` also accepted).
@@ -116,10 +118,12 @@
 //! anchor that `[#vision]` resolves against.
 //!
 //! Block styles: `{ style = "name" }` before a heading, paragraph, list or
-//! blockquote selects that entry of [`Theme::block_styles`]. The parser
-//! lowers the block into spacers and rules around it, and a display block
-//! when the style restyles the text (see [`BlockStyle`]). A heading still
-//! takes `numbered` and `label`, a blockquote `background`.
+//! blockquote selects an entry of [`Theme::block_styles`]. The styled
+//! block retains its semantics, label, pagination settings and source line.
+//!
+//! [`Textris::push_markdown_with_slots`](crate::build::Textris::push_markdown_with_slots)
+//! accepts standalone `@slot(name)` lines for single-use, prebuilt blocks.
+//! Ordinary Markdown and nested quotes reject slots.
 //!
 //! Box attributes: `{ background = "highlight" }` before a blockquote names a
 //! palette role (`text`, `muted` or `highlight`); only palette roles, no
@@ -250,7 +254,13 @@ fn err<T>(line: usize, message: impl Into<String>) -> Result<T> {
 /// front matter sets document chrome and there is nowhere to put it in a
 /// `Vec<Block>`. Use `push_markdown` for such documents.
 pub fn parse_markdown(source: &str, options: &ParseOptions) -> Result<Vec<Block>> {
-    let (front_matter, blocks, _) = parse_document(source, options, &Theme::default())?;
+    parse_with_theme(source, options, &Theme::default())
+}
+
+/// Parse a body fragment using the document's styles. References remain
+/// unresolved until the caller assembles and builds the complete document.
+pub fn parse_with_theme(source: &str, options: &ParseOptions, theme: &Theme) -> Result<Vec<Block>> {
+    let (front_matter, blocks, _) = parse_document(source, options, theme, Default::default())?;
     if front_matter.is_some() {
         return err(
             1,
@@ -309,6 +319,7 @@ pub(crate) fn parse_document(
     source: &str,
     options: &ParseOptions,
     theme: &Theme,
+    mut slots: std::collections::BTreeMap<&str, Vec<Block>>,
 ) -> Result<(Option<FrontMatter>, Vec<Block>, Vec<usize>)> {
     if source.len() > options.limits.max_text_bytes {
         return err(1, "Markdown source exceeds the configured byte limit");
@@ -328,7 +339,13 @@ pub(crate) fn parse_document(
         quote_depth: 0,
     };
     let (front_matter, body_start) = parser.front_matter(&lines)?;
-    let (blocks, source_lines) = parser.blocks(&lines[body_start..])?.into_iter().unzip();
+    let (blocks, source_lines) = parser
+        .blocks(&lines[body_start..], &mut slots)?
+        .into_iter()
+        .unzip();
+    if let Some(name) = slots.keys().next() {
+        return err(lines.len().max(1), format!("unused slot `{name}`"));
+    }
     Ok((front_matter, blocks, source_lines))
 }
 
@@ -701,7 +718,11 @@ impl Parser<'_> {
     /// Each block is paired with the 1-based source line it starts at (its
     /// attribute line, when it has one), which is what
     /// [`parse_document`] turns into a source map.
-    fn blocks(&self, lines: &[Line]) -> Result<Vec<(Block, usize)>> {
+    fn blocks(
+        &self,
+        lines: &[Line],
+        slots: &mut std::collections::BTreeMap<&str, Vec<Block>>,
+    ) -> Result<Vec<(Block, usize)>> {
         let mut out = Vec::new();
         let mut i = 0;
         while i < lines.len() {
@@ -746,7 +767,7 @@ impl Parser<'_> {
                     keep_with_next = a.bool("keep-with-next")?.unwrap_or(false);
                     keep_together = a.bool("keep-together")?.unwrap_or(false);
                 }
-                if kind != Kind::TableRow
+                if !matches!(kind, Kind::TableRow | Kind::Directive)
                     && let Some(name) = a.string("style")?
                 {
                     style = Some(self.block_style(&name, a.line)?);
@@ -755,19 +776,38 @@ impl Parser<'_> {
                     attrs = None;
                 }
             }
-            let (block, next) = self.block(lines, i, attrs)?;
-            // A paragraph that held only comments (or an interpolated value
-            // that came out empty) is nothing, not an empty block.
-            if !matches!(&block, Block::Paragraph(runs) if runs.is_empty()) {
-                let block = block.with_pagination(keep_with_next, keep_together);
-                match style {
-                    Some((style, line)) => {
-                        out.extend(lower(style, block, line)?.into_iter().map(|b| (b, start)))
-                    }
-                    None => out.push((block, start)),
+            let text = lines[i].text.trim();
+            if self.quote_depth == 0
+                && let Some(name) = text
+                    .strip_prefix("@slot(")
+                    .and_then(|s| s.strip_suffix(')'))
+            {
+                if start != lines[i].number
+                    || name.is_empty()
+                    || !name
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+                {
+                    return err(start, "expected a standalone `@slot(name)`");
                 }
+                let Some(blocks) = slots.remove(name) else {
+                    return err(start, format!("unknown or repeated slot `{name}`"));
+                };
+                out.extend(blocks.into_iter().map(|b| (b, start)));
+                i += 1;
+            } else {
+                let (block, next) = self.block(lines, i, attrs)?;
+                // A paragraph that held only comments (or an interpolated value
+                // that came out empty) is nothing, not an empty block.
+                if !matches!(&block, Block::Paragraph(runs) if runs.is_empty()) {
+                    let block = match style {
+                        Some((style, line)) => apply_style(style, block, line)?,
+                        None => block,
+                    };
+                    out.push((block.with_pagination(keep_with_next, keep_together), start));
+                }
+                i = next;
             }
-            i = next;
             if let Some(line) = lines.get(i)
                 && classify(line.text) != Kind::Blank
             {
@@ -911,7 +951,11 @@ impl Parser<'_> {
                 style,
                 // Blocks nested in a box are not top-level, so their source
                 // lines go unused: the source map covers top-level blocks only.
-                content: nested.blocks(&inner)?.into_iter().map(|(b, _)| b).collect(),
+                content: nested
+                    .blocks(&inner, &mut Default::default())?
+                    .into_iter()
+                    .map(|(b, _)| b)
+                    .collect(),
             },
             i,
         ))
@@ -1128,6 +1172,12 @@ impl Parser<'_> {
             None if has_header => TableStyle::data(),
             None => TableStyle::label(),
         };
+        let fixed = style
+            .format
+            .as_ref()
+            .or(self.theme.table.format.as_ref())
+            .is_some_and(|f| f.fixed_layout);
+        validate_table_style(&style, &headers, &attrs, fixed)?;
         if let Some(align) = alignment
             && align.iter().any(|&a| a != Align::Left)
         {
@@ -1523,64 +1573,78 @@ fn no_attrs(attrs: Option<Attrs>, what: &str) -> Result<()> {
     }
 }
 
-/// Lower a block with a [`BlockStyle`] into plain blocks: the spacers and
-/// rules around it, and its text as a display block when the style sets one.
-fn lower(style: &BlockStyle, block: Block, line: usize) -> Result<Vec<Block>> {
-    let restyle = |mut content: Vec<Inline>| {
-        if style.plain {
-            for run in &mut content {
-                run.bold = false;
-                run.italic = false;
-            }
+/// A named form preset must preserve its printed fields and column geometry.
+fn validate_table_style(
+    style: &TableStyle,
+    headers: &[Cell],
+    attrs: &Attrs,
+    fixed: bool,
+) -> Result<()> {
+    if let Some(name) = &style.name {
+        if !style.header && headers.iter().any(|c| !c.is_blank()) {
+            return err(
+                attrs.line,
+                format!("headerless style `{name}` would hide the header"),
+            );
         }
-        content
-    };
-    let block = match block {
-        Block::Heading {
-            level,
-            content,
-            numbered,
-            label,
-        } => match style.text {
-            Some(text) => Block::Display {
-                content: restyle(content),
-                level: Some(level),
-                style: text,
-            },
-            None => Block::Heading {
-                level,
-                content: restyle(content),
-                numbered,
-                label,
-            },
-        },
-        Block::Paragraph(content) => match style.text {
-            Some(text) => Block::Display {
-                content: restyle(content),
-                level: None,
-                style: text,
-            },
-            None => Block::Paragraph(restyle(content)),
-        },
-        other => {
-            if style.text.is_some() || style.plain {
+        if fixed && let ColumnWidths::Custom(widths) = &style.columns {
+            if style.header && headers.iter().all(Cell::is_blank) {
+                return err(attrs.line, format!("style `{name}` requires a header"));
+            }
+            if widths.len() != headers.len() {
                 return err(
-                    line,
-                    "a style that sets `text` or `plain` applies to headings and paragraphs only",
+                    attrs.line,
+                    format!(
+                        "style `{name}` expects {} columns, got {}",
+                        widths.len(),
+                        headers.len()
+                    ),
                 );
             }
-            other
+            if attrs.entries.iter().any(|(key, _)| {
+                matches!(
+                    key.as_str(),
+                    "widths" | "row-height" | "font-size" | "flush-first"
+                )
+            }) {
+                return err(
+                    attrs.line,
+                    format!("cannot override fixed geometry of style `{name}`"),
+                );
+            }
         }
-    };
-    let mut out = Vec::new();
-    out.extend(style.space_above.map(Block::Spacer));
-    out.extend(style.rule_above.map(Block::Rule));
-    out.extend(style.rule_gap_above.map(Block::Spacer));
-    out.push(block);
-    out.extend(style.rule_gap_below.map(Block::Spacer));
-    out.extend(style.rule_below.map(Block::Rule));
-    out.extend(style.space_below.map(Block::Spacer));
-    Ok(out)
+    }
+    Ok(())
+}
+
+/// Keep the original heading, label and source position until layout.
+fn apply_style(style: &BlockStyle, mut block: Block, line: usize) -> Result<Block> {
+    if (style.numbering.is_some() || style.running_title.is_some())
+        && !matches!(block, Block::Heading { .. })
+    {
+        return err(line, "numbering and running titles require a heading");
+    }
+    match &mut block {
+        Block::Heading { content, .. } | Block::Paragraph(content) => {
+            if style.plain {
+                for run in content {
+                    run.bold = false;
+                    run.italic = false;
+                }
+            }
+        }
+        _ if style.text.is_some() || style.plain => {
+            return err(
+                line,
+                "a style that sets `text` or `plain` applies to headings and paragraphs only",
+            );
+        }
+        _ => {}
+    }
+    Ok(Block::Styled {
+        block: Box::new(block),
+        style: Box::new(style.clone()),
+    })
 }
 
 /// Unwrap a front-matter value: the inner text of a double-quoted string. The
@@ -2567,28 +2631,46 @@ mod tests {
     }
 
     #[test]
-    fn a_block_style_lowers_into_rules_spacers_and_display_text() {
+    fn styled_blocks_preserve_references_and_source_positions() {
         let mut doc = Textris::with_theme(styled_theme());
         doc.push_markdown(
-            "{ style = \"title\" }\n# *Big*\n\n{ style = \"spaced\" }\n- item\n",
+            "{ style = title, numbered, label = title, keep-with-next }\n# *Big*\n\n{ style = spaced }\n- item [#title]\n",
             &ParseOptions::default(),
-        )
-        .unwrap();
-        let blocks = &doc.document().blocks;
-        assert!(
-            matches!(
-                blocks.as_slice(),
-                [
-                    Block::Rule(rule),
-                    Block::Spacer(20.),
-                    Block::Display { content, level: Some(1), .. },
-                    Block::Spacer(30.),
-                    Block::Spacer(12.),
-                    Block::BulletList(_),
-                ] if rule.width == 2. && !content[0].italic
-            ),
-            "{blocks:?}"
-        );
+        ).unwrap();
+        assert_eq!(doc.source_map(), &[(0, 1), (1, 4)]);
+        let doc = doc.build();
+        assert_eq!(doc.blocks[0].pagination(), (true, false));
+        let Block::Heading { content, .. } = doc.blocks[0].inner() else {
+            panic!()
+        };
+        assert_eq!(plain_text(content), "1. Big");
+        assert!(!content[1].italic);
+        let Block::BulletList(items) = doc.blocks[1].inner() else {
+            panic!()
+        };
+        assert_eq!(plain_text(&items[0]), "item 1");
+    }
+
+    #[test]
+    fn slots_are_top_level_single_use_and_atomic() {
+        let mut doc = Textris::new();
+        let slots = || [("part", vec![Block::Spacer(1.), Block::Spacer(2.)])].into();
+        for bad in [
+            "@slot(other)",
+            "@slot(part)\n\n@slot(part)",
+            "text",
+            "> @slot(part)",
+            "{ keep-together }\n@slot(part)",
+        ] {
+            assert!(
+                doc.push_markdown_with_slots(bad, &Default::default(), slots())
+                    .is_err()
+            );
+            assert!(doc.document().blocks.is_empty());
+        }
+        doc.push_markdown_with_slots("Title\n\n@slot(part)", &Default::default(), slots())
+            .unwrap();
+        assert_eq!(doc.source_map(), &[(0, 1), (1, 3), (2, 3)]);
     }
 
     #[test]

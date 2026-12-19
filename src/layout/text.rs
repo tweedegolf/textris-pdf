@@ -23,6 +23,8 @@ use crate::{
 pub(super) enum WordKind {
     /// A shaped run of glyphs.
     Text,
+    /// A numeric fraction shaped as three runs. The offset is in UTF-8 bytes.
+    Fraction { slash: usize },
     /// A zero-width marker for a hard line break (`'\n'`): [`Engine::wrap`]
     /// ends the current line here and the marker itself is never drawn.
     HardBreak,
@@ -36,6 +38,7 @@ pub(super) enum WordKind {
 #[derive(Debug, Clone)]
 pub(super) struct Word {
     pub(super) style: Style,
+    feature: Option<[u8; 4]>,
     pub(super) color: Option<rgb::Color>,
     pub(super) text: String,
     pub(super) glyphs: Arc<[KrillaGlyph]>,
@@ -62,6 +65,7 @@ impl Word {
     fn marker(kind: WordKind, color: Option<rgb::Color>, width: f32) -> Self {
         Self {
             style: Style::Regular,
+            feature: None,
             color,
             text: String::new(),
             glyphs: Vec::new().into(),
@@ -71,6 +75,16 @@ impl Word {
             break_before: false,
         }
     }
+}
+
+/// Text, font size and baseline shift for a diagonal fraction. Use the same
+/// geometry for measuring and painting, even with partial OpenType support.
+fn fraction_parts(text: &str, slash: usize, size: f32) -> [(&str, f32, f32); 3] {
+    [
+        (&text[..slash], size * 0.65, -size * 0.35),
+        ("⁄", size, 0.),
+        (&text[slash + '⁄'.len_utf8()..], size * 0.65, size * 0.12),
+    ]
 }
 
 /// A soft hyphen: an invisible break opportunity inside a word, drawn as a
@@ -115,6 +129,7 @@ fn runs(line: &[Word]) -> impl Iterator<Item = &[Word]> {
         a.kind == WordKind::Text
             && b.kind == WordKind::Text
             && a.style == b.style
+            && a.feature == b.feature
             && a.color == b.color
             && b.space_before.is_none_or(|space| space == b.style)
     })
@@ -198,6 +213,7 @@ impl Engine<'_> {
             let shaped = self.fonts.shape(style, text);
             let width = shaped.width(size);
             self.push(Element::Text(TextElement {
+                actual_text: None,
                 x,
                 baseline,
                 size,
@@ -249,6 +265,27 @@ impl Engine<'_> {
         width
     }
 
+    pub(super) fn format_fractions(&self, words: &mut [Word], size: f32) {
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        for word in words {
+            if let Some((n, d)) = word.text.split_once('⁄')
+                && digits(n)
+                && digits(d)
+            {
+                let slash = n.len();
+                word.kind = WordKind::Fraction { slash };
+                word.width = fraction_parts(&word.text, slash, size)
+                    .into_iter()
+                    .map(|(text, font_size, _)| {
+                        self.fonts
+                            .shape_with_feature(word.style, text, word.feature)
+                            .width(font_size)
+                    })
+                    .sum();
+            }
+        }
+    }
+
     /// Emit one line of words starting at `(x_left, top)`, merging consecutive
     /// same-style, same-color words into a single text element.
     pub(super) fn draw_line(
@@ -266,6 +303,29 @@ impl Engine<'_> {
                 x += self.space_width(&run[0], size);
             }
             let run_color = run[0].color.unwrap_or(color);
+            if let WordKind::Fraction { slash } = run[0].kind {
+                let word = &run[0];
+                let mut actual = Some(word.text.clone());
+                for (part, size, offset) in fraction_parts(&word.text, slash, size) {
+                    let shaped = self
+                        .fonts
+                        .shape_with_feature(word.style, part, word.feature);
+                    let width = shaped.width(size);
+                    self.push(Element::Text(TextElement {
+                        actual_text: Some(actual.take().unwrap_or_default()),
+                        x,
+                        baseline: baseline + offset,
+                        size,
+                        color: run_color,
+                        style: word.style,
+                        glyphs: shaped.glyphs,
+                        text: part.into(),
+                        tag: self.current_tag,
+                    }))?;
+                    x += width;
+                }
+                continue;
+            }
             // A fill-in line draws a baseline stroke rather than glyphs.
             if let WordKind::FillIn { constrained } = run[0].kind {
                 if constrained {
@@ -285,6 +345,7 @@ impl Engine<'_> {
             }
             let (text, glyphs, width) = self.merge_run(run, size);
             self.push(Element::Text(TextElement {
+                actual_text: None,
                 x,
                 baseline,
                 size,
@@ -317,7 +378,9 @@ impl Engine<'_> {
             text.push_str(&word.text);
         }
         let apart = self.words_width(words, size);
-        let whole = self.fonts.shape(style, &text);
+        let whole = self
+            .fonts
+            .shape_with_feature(style, &text, words[0].feature);
         if whole.width(size) <= apart + FIT_EPSILON {
             return (text, whole.glyphs.clone(), whole.width(size));
         }
@@ -351,6 +414,17 @@ impl Engine<'_> {
         base_bold: bool,
         base_italic: bool,
         size: f32,
+    ) -> Vec<Word> {
+        self.tokenize_with_feature(inlines, base_bold, base_italic, size, None)
+    }
+
+    pub(super) fn tokenize_with_feature(
+        &self,
+        inlines: &[Inline],
+        base_bold: bool,
+        base_italic: bool,
+        size: f32,
+        feature: Option<[u8; 4]>,
     ) -> Vec<Word> {
         // The text of all runs, with the byte offset each run ends at.
         let mut text = String::new();
@@ -407,7 +481,7 @@ impl Engine<'_> {
                         for (face, piece) in self.fonts.split(style, token) {
                             if !piece.is_empty() {
                                 add(
-                                    self.shape_word(face, color, &token[piece], size),
+                                    self.shape_word(face, color, &token[piece], size, feature),
                                     &mut space,
                                 );
                             }
@@ -460,8 +534,10 @@ impl Engine<'_> {
                 continue;
             }
             for word in group {
-                // Only text can be split; a fill-in line is atomic.
-                if word.width > max_width + FIT_EPSILON && word.kind == WordKind::Text {
+                // Over-wide fractions fall back to ordinary text fragments.
+                if word.width > max_width + FIT_EPSILON
+                    && matches!(word.kind, WordKind::Text | WordKind::Fraction { .. })
+                {
                     units.extend(
                         self.break_word(&word, max_width, size)
                             .into_iter()
@@ -503,7 +579,7 @@ impl Engine<'_> {
                     *last = Word {
                         space_before: last.space_before,
                         break_before: last.break_before,
-                        ..self.shape_word(last.style, last.color, &text, size)
+                        ..self.shape_word(last.style, last.color, &text, size, last.feature)
                     };
                 }
                 lines.push(std::mem::take(&mut line));
@@ -520,6 +596,68 @@ impl Engine<'_> {
             lines.push(Vec::new());
         }
         lines
+    }
+
+    /// Shorten the last visible line at a grapheme boundary. If the
+    /// ellipsis itself cannot fit, keep the full content for diagnostics.
+    pub(super) fn ellipsize(
+        &self,
+        lines: &mut Vec<Vec<Word>>,
+        limit: usize,
+        width: f32,
+        size: f32,
+    ) -> bool {
+        if limit == 0 || lines.len() <= limit {
+            return false;
+        }
+        let line = &mut lines[limit - 1];
+        let (style, color) = line
+            .last()
+            .map_or((Style::Regular, None), |w| (w.style, w.color));
+        let ellipsis = self.shape_word(style, color, "…", size, None);
+        let room = width - ellipsis.width;
+        if room < 0. {
+            return false;
+        }
+        while self.words_width(line, size) > room + FIT_EPSILON {
+            let Some(word) = line.pop() else {
+                break;
+            };
+            let gap = if line.is_empty() {
+                0.
+            } else {
+                self.space_width(&word, size)
+            };
+            let remaining = room - self.words_width(line, size) - gap;
+            if remaining > 0. && !word.text.is_empty() {
+                let ends: Vec<_> = word
+                    .text
+                    .grapheme_indices(true)
+                    .map(|(i, g)| i + g.len())
+                    .collect();
+                let count = ends.partition_point(|&end| {
+                    self.fonts
+                        .shape_with_feature(word.style, &word.text[..end], word.feature)
+                        .width(size)
+                        <= remaining
+                });
+                if count > 0 {
+                    let mut prefix = self.shape_word(
+                        word.style,
+                        word.color,
+                        &word.text[..ends[count - 1]],
+                        size,
+                        word.feature,
+                    );
+                    prefix.space_before = word.space_before;
+                    line.push(prefix);
+                }
+                break;
+            }
+        }
+        line.push(ellipsis);
+        lines.truncate(limit);
+        true
     }
 
     /// Break an over-wide word into re-shaped fragments of whole grapheme
@@ -554,7 +692,7 @@ impl Engine<'_> {
                 .max(1);
             let fitting = |count: usize| {
                 let text = &word.text[start..ends[first + count - 1].0];
-                let fragment = self.shape_word(word.style, word.color, text, size);
+                let fragment = self.shape_word(word.style, word.color, text, size, word.feature);
                 (count == 1 || fragment.width <= max_width + FIT_EPSILON).then_some(fragment)
             };
             let mut count = estimate;
@@ -585,9 +723,17 @@ impl Engine<'_> {
 
     /// Shape a piece of text into a [`Word`] at the given size, to be placed
     /// by its caller: it neither follows a space nor allows a break.
-    fn shape_word(&self, style: Style, color: Option<rgb::Color>, text: &str, size: f32) -> Word {
-        let shaped = self.fonts.shape(style, text);
+    fn shape_word(
+        &self,
+        style: Style,
+        color: Option<rgb::Color>,
+        text: &str,
+        size: f32,
+        feature: Option<[u8; 4]>,
+    ) -> Word {
+        let shaped = self.fonts.shape_with_feature(style, text, feature);
         Word {
+            feature,
             style,
             color,
             text: text.to_string(),

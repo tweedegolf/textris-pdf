@@ -3,6 +3,7 @@
 //! separate modules.
 mod columns;
 mod fragment;
+mod header;
 mod paint;
 
 #[cfg(test)]
@@ -75,7 +76,12 @@ pub(super) struct MeasuredTable<'d> {
     pub start: f32,
 }
 
-impl MeasuredTable<'_> {
+impl<'d> MeasuredTable<'d> {
+    pub(super) fn into_body(self) -> (super::Body<'d>, f32, f32) {
+        let (height, start) = (self.height, self.start);
+        (super::Body::Table(self), height, start)
+    }
+
     /// An attached first row may need to share a fresh page with a heading.
     pub(super) fn start_in(&self, room: f32) -> f32 {
         if self.start <= room + FIT_EPSILON {
@@ -86,6 +92,7 @@ impl MeasuredTable<'_> {
 }
 
 struct Row<'d> {
+    band: Option<header::Band>,
     cells: &'d [Cell],
     content: Vec<CellLines>,
     padding: f32,
@@ -95,9 +102,11 @@ struct Row<'d> {
     split: bool,
     fragment: f32,
     constrained: bool,
+    overflow: Option<usize>,
 }
 
 struct CellLines {
+    shortened: bool,
     lines: Vec<Vec<Word>>,
     first_height: f32,
     advance: f32,
@@ -164,6 +173,15 @@ impl<'theme> Engine<'theme> {
     }
 
     pub(super) fn measure_table<'d>(&self, table: &'d Table, width: f32) -> MeasuredTable<'d> {
+        self.measure_banded(table, width, &[])
+    }
+
+    pub(super) fn measure_banded<'d>(
+        &self,
+        table: &'d Table,
+        width: f32,
+        groups: &[crate::model::HeaderGroup],
+    ) -> MeasuredTable<'d> {
         let columns = table.columns();
         let style = &table.style;
         if columns == 0 {
@@ -180,12 +198,12 @@ impl<'theme> Engine<'theme> {
         let widths = self.column_widths(table, columns, width);
         let capacity = self.bottom - self.top;
         let header = table.has_header().then(|| {
-            self.measure_row(
-                &table.headers,
-                &widths,
-                &self.row_style(style, true, None),
-                capacity,
-            )
+            let header_style = self.row_style(style, true, None);
+            let mut row = self.measure_row(&table.headers, &widths, &header_style, capacity);
+            if !groups.is_empty() {
+                self.add_band(&mut row, groups, &widths, &header_style, capacity);
+            }
+            row
         });
         let body = self.row_style(style, false, None);
         let fragment = self.fragment_height(&body, columns);
@@ -219,6 +237,22 @@ impl<'theme> Engine<'theme> {
         }
     }
 
+    fn cell_words(&self, cell: &Cell, style: &RowStyle, column: usize) -> Vec<Word> {
+        let size = style.size(column);
+        let format = style.cell(column);
+        let mut words = self.tokenize_with_feature(
+            cell.inlines(),
+            style.bold,
+            style.italic,
+            size,
+            format.font_feature,
+        );
+        if format.fractions {
+            self.format_fractions(&mut words, size);
+        }
+        words
+    }
+
     fn measure_row<'d>(
         &self,
         cells: &'d [Cell],
@@ -228,9 +262,11 @@ impl<'theme> Engine<'theme> {
     ) -> Row<'d> {
         let padding = 2. * style.inset_y;
         let room = (capacity - padding).max(0.);
-        let mut minimum = style.row_min_height;
+        let exact = style.format.and_then(|f| f.height);
+        let mut minimum = exact.map_or(style.row_min_height, |h| (h - padding).max(0.));
         let mut checkbox = 0_f32;
-        for cell in cells {
+        let mut overflow = None;
+        for (c, cell) in cells.iter().enumerate() {
             match cell {
                 Cell::Checkbox(checked) => {
                     checkbox = checkbox.max(self.theme.checkbox.table_side(*checked))
@@ -238,6 +274,9 @@ impl<'theme> Engine<'theme> {
                 Cell::Spacer(height) => minimum = minimum.max(*height),
                 Cell::FillIn => minimum = minimum.max(self.theme.table.fill_in_min_height),
                 _ => {}
+            }
+            if exact.is_some_and(|h| minimum.max(checkbox) + padding > h + FIT_EPSILON) {
+                overflow.get_or_insert(c + 1);
             }
         }
         let max_pages = self.remaining.max_spacer_pages;
@@ -249,7 +288,7 @@ impl<'theme> Engine<'theme> {
         minimum = minimum.max(checkbox.min(room));
         let mut height = minimum;
         let mut first = checkbox;
-        let content = widths
+        let content: Vec<CellLines> = widths
             .iter()
             .enumerate()
             .map(|(c, &width)| {
@@ -257,25 +296,31 @@ impl<'theme> Engine<'theme> {
                 let cell = cells.get(c);
                 let first_height = self.text_height(1, size);
                 let advance = size * self.theme.spacing.line_height;
+                let mut shortened = false;
                 let lines = match cell {
-                    Some(Cell::Text(inlines)) if !inlines.is_empty() => {
+                    Some(cell @ Cell::Text(inlines)) if !inlines.is_empty() => {
                         let available = self.cell_available_width(width, c, style);
-                        let lines = self.wrap(
-                            self.tokenize(inlines, style.bold, style.italic, size),
-                            available,
-                            size,
-                        );
+                        let mut lines = self.wrap(self.cell_words(cell, style, c), available, size);
+                        if let Some(max) = style.cell(c).max_lines {
+                            shortened =
+                                self.ellipsize(&mut lines, usize::from(max), available, size);
+                        }
                         height = height.max(self.text_height(lines.len(), size));
                         first = first.max(first_height);
                         lines
                     }
                     Some(Cell::Checkbox(_) | Cell::Spacer(_) | Cell::FillIn) => Vec::new(),
+                    _ if exact.is_some() => Vec::new(),
                     _ => {
                         height = height.max(first_height);
                         Vec::new()
                     }
                 };
+                if exact.is_some_and(|h| height + padding > h + FIT_EPSILON) {
+                    overflow.get_or_insert(c + 1);
+                }
                 CellLines {
+                    shortened,
                     lines,
                     first_height,
                     advance,
@@ -283,13 +328,28 @@ impl<'theme> Engine<'theme> {
             })
             .collect();
         height += padding;
+        if exact.is_some_and(|h| {
+            !h.is_finite()
+                || h <= 0.
+                || (height - h).abs() > FIT_EPSILON
+                || h > capacity + FIT_EPSILON
+        }) {
+            overflow.get_or_insert(1);
+        }
         let split = height > capacity + FIT_EPSILON;
         let fragment = first
             .max(minimum.min(self.text_height(1, style.size)))
             .min(room)
             + padding;
+        // An exact row cannot split to accommodate a preceding heading.
+        let fragment = if exact.is_some() && !split {
+            height
+        } else {
+            fragment
+        };
         let start = if split { fragment } else { height };
         Row {
+            band: None,
             cells,
             content,
             padding,
@@ -299,6 +359,7 @@ impl<'theme> Engine<'theme> {
             split,
             fragment,
             constrained,
+            overflow,
         }
     }
 
@@ -324,11 +385,23 @@ impl<'theme> Engine<'theme> {
         let first_element = self.pages[first_page].elements.len();
         self.structure.open(StructTag::Table);
         let header_style = self.row_style(style, true, None);
-        let repeat_tags = vec![Tagging::Artifact; columns];
+        let group_count = table
+            .header
+            .as_ref()
+            .and_then(|r| r.band.as_ref())
+            .map_or(0, |b| b.groups.len());
+        let repeat_tags = vec![Tagging::Artifact; columns + group_count];
         let stripe = usize::from(self.table_format(style).is_some_and(|f| f.stripe_even));
         let header = table.header.iter().map(|r| (true, r));
         let body = table.rows.iter().map(|r| (false, r));
         for (index, (is_header, row)) in header.chain(body).enumerate() {
+            if let Some(column) = row.overflow {
+                self.warnings.insert(Warning::RowOverflow {
+                    block: self.block_pages.len(),
+                    row: index + 1,
+                    column,
+                });
+            }
             if row.constrained {
                 self.warnings.insert(Warning::RowHeightConstrained);
             }
@@ -341,7 +414,10 @@ impl<'theme> Engine<'theme> {
                 striped.then_some(self.theme.palette.highlight),
             );
             let scope = is_header.then_some(TableHeaderScope::Column);
-            let tags = self.push_row_structure(scope, columns);
+            let tags = match &row.band {
+                Some(band) => self.band_structure(band),
+                None => self.push_row_structure(scope, columns),
+            };
             let first = index == usize::from(table.header.is_some());
             let split = row.split
                 || (attached

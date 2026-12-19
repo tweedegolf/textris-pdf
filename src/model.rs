@@ -118,6 +118,9 @@ fn number_headings(
     ref_style: RefStyle,
 ) {
     for block in blocks {
+        let numbering = block
+            .presentation()
+            .and_then(|style| style.numbering.clone());
         match block.inner_mut() {
             Block::Heading {
                 level,
@@ -126,6 +129,9 @@ fn number_headings(
                 label,
             } if *numbered => {
                 let level = (*level).clamp(1, 6) as usize;
+                if numbering.as_ref().is_some_and(|n| n.restart) {
+                    counters[level] = 0;
+                }
                 counters[level] += 1;
                 for deeper in counters[level + 1..].iter_mut() {
                     *deeper = 0;
@@ -146,9 +152,17 @@ fn number_headings(
                     refs.insert(label, resolved);
                 }
                 if prefix {
-                    content.insert(0, Inline::new(format!("{number}. ")));
+                    let displayed = match numbering {
+                        Some(n) => format!("{}{}{}", n.prefix, number, n.suffix),
+                        None => format!("{number}. "),
+                    };
+                    content.insert(0, Inline::new(displayed));
                 }
                 *numbered = false;
+            }
+            Block::Sheet { body, bottom } => {
+                number_headings(body, counters, refs, prefix, ref_style);
+                number_headings(bottom, counters, refs, prefix, ref_style);
             }
             Block::Columns { columns, .. } => {
                 for column in columns {
@@ -168,7 +182,11 @@ fn number_headings(
 fn resolve_refs_in_blocks(blocks: &mut [Block], refs: &HashMap<String, String>) {
     for block in blocks {
         match block.inner_mut() {
-            Block::Paginated { .. } => unreachable!("unwrapped above"),
+            Block::Sheet { body, bottom } => {
+                resolve_refs_in_blocks(body, refs);
+                resolve_refs_in_blocks(bottom, refs);
+            }
+            Block::Paginated { .. } | Block::Styled { .. } => unreachable!("unwrapped above"),
             Block::Display { content, .. }
             | Block::Heading { content, .. }
             | Block::Paragraph(content) => resolve_refs_in_inlines(content, refs),
@@ -182,7 +200,7 @@ fn resolve_refs_in_blocks(blocks: &mut [Block], refs: &HashMap<String, String>) 
                     resolve_refs_in_inlines(item, refs);
                 }
             }
-            Block::Table(table) => {
+            Block::Table(table) | Block::GroupedTable(GroupedTable { table, .. }) => {
                 for cell in table
                     .headers
                     .iter_mut()
@@ -234,6 +252,8 @@ pub enum Block {
     Paragraph(Vec<Inline>),
     /// A table.
     Table(Table),
+    /// A table with a second tier of column headings.
+    GroupedTable(GroupedTable),
     /// A task list (`- [ ]` / `- [x]`), rendered with checkboxes.
     TaskList(Vec<TaskItem>),
     /// A plain bullet list.
@@ -249,6 +269,17 @@ pub enum Block {
     Box {
         style: BoxStyle,
         content: Vec<Block>,
+    },
+    /// Presentation applied to one semantic block, including its decorations.
+    Styled {
+        block: Box<Block>,
+        style: Box<crate::theme::BlockStyle>,
+    },
+    /// A top-level form that ends the page. The bottom region is reserved
+    /// before the body is placed. Checked PDF output rejects overflow.
+    Sheet {
+        body: Vec<Block>,
+        bottom: Vec<Block>,
     },
     /// PDF pagination preferences. This still counts as a single block
     /// for the source map, section numbering and structural exports.
@@ -282,18 +313,26 @@ pub enum Block {
 }
 
 impl Block {
-    /// The content of a block, ignoring PDF pagination preferences.
+    /// The content of a block, ignoring style and pagination wrappers.
     pub fn inner(&self) -> &Self {
         match self {
-            Self::Paginated { block, .. } => block.inner(),
+            Self::Paginated { block, .. } | Self::Styled { block, .. } => block.inner(),
             other => other,
         }
     }
 
     pub(crate) fn inner_mut(&mut self) -> &mut Self {
         match self {
-            Self::Paginated { block, .. } => block.inner_mut(),
+            Self::Paginated { block, .. } | Self::Styled { block, .. } => block.inner_mut(),
             other => other,
+        }
+    }
+
+    pub(crate) fn presentation(&self) -> Option<&crate::theme::BlockStyle> {
+        match self {
+            Self::Styled { style, .. } => Some(style),
+            Self::Paginated { block, .. } => block.presentation(),
+            _ => None,
         }
     }
 
@@ -307,6 +346,7 @@ impl Block {
                 let (next, together) = block.pagination();
                 (next || *keep_with_next, together || *keep_together)
             }
+            Self::Styled { block, .. } => block.pagination(),
             _ => (false, false),
         }
     }
@@ -462,6 +502,8 @@ pub enum Cell {
     Text(Vec<Inline>),
     /// An empty cell with a fill-in line along its bottom (a blank form field).
     FillIn,
+    /// One writing field divided into equal boxes, overriding column guides.
+    Digits(u8, crate::theme::Rule),
     /// A printed checkbox, centered in its cell.
     Checkbox(bool),
     /// A deliberately empty cell: nothing is drawn.
@@ -484,7 +526,7 @@ impl Cell {
     pub fn is_blank(&self) -> bool {
         match self {
             Self::Text(inlines) => inlines.iter().all(|run| run.text.trim().is_empty()),
-            Self::FillIn | Self::Checkbox(_) => false,
+            Self::FillIn | Self::Checkbox(_) | Self::Digits(..) => false,
             Self::Blank | Self::Spacer(_) => true,
         }
     }
@@ -497,6 +539,71 @@ pub struct Table {
     pub style: TableStyle,
     pub headers: Vec<Cell>,
     pub rows: Vec<Vec<Cell>>,
+}
+
+/// One heading above a contiguous, zero-based range of columns.
+#[derive(Clone, Debug)]
+pub struct HeaderGroup {
+    pub columns: std::ops::Range<usize>,
+    pub title: String,
+}
+
+/// A validated two-tier PDF header. Columns outside a group span both tiers.
+#[derive(Clone, Debug)]
+pub struct GroupedTable {
+    pub(crate) table: Table,
+    pub(crate) groups: Vec<HeaderGroup>,
+}
+
+impl GroupedTable {
+    /// Group textual headers in ordered, disjoint ranges above a rectangular body.
+    pub fn new(table: Table, groups: Vec<HeaderGroup>) -> Result<Self, &'static str> {
+        let n = table.headers.len();
+        if groups.is_empty() || !table.has_header() || table.rows.iter().any(|r| r.len() != n) {
+            return Err("expected groups, a header and matching body widths");
+        }
+        if table
+            .headers
+            .iter()
+            .any(|cell| !matches!(cell, Cell::Text(_) | Cell::Blank))
+        {
+            return Err("grouped headers must be text or blank");
+        }
+        let mut end = 0;
+        for group in &groups {
+            if group.title.trim().is_empty()
+                || group.columns.is_empty()
+                || group.columns.start < end
+                || group.columns.end > n
+            {
+                return Err(
+                    "header group needs a title and an ordered, disjoint range within the table",
+                );
+            }
+            end = group.columns.end;
+        }
+        Ok(Self { table, groups })
+    }
+
+    pub fn table(&self) -> &Table {
+        &self.table
+    }
+    pub fn groups(&self) -> &[HeaderGroup] {
+        &self.groups
+    }
+
+    /// Flatten the extra tier for formats without spanning cells.
+    #[cfg(any(feature = "markdown", feature = "docx"))]
+    pub(crate) fn flat(&self) -> Table {
+        let mut table = self.table.clone();
+        for group in &self.groups {
+            let first = &mut table.headers[group.columns.start];
+            let mut label = vec![Inline::new(format!("{} ", group.title))];
+            label.extend_from_slice(first.inlines());
+            *first = Cell::Text(label);
+        }
+        table
+    }
 }
 
 impl Table {
@@ -521,6 +628,9 @@ pub enum SectionContent {
     Text(String),
     /// A sequence of styled [`Inline`] runs (reuses the same type as body text).
     Spans(Vec<Inline>),
+    /// First level-one heading on this page, otherwise the most recent one.
+    /// Resolved by the PDF renderer after pagination.
+    RunningTitle,
     /// Page counter: called with `(page, total)`, returns styled [`Inline`] runs.
     PageCounter(Arc<dyn Fn(usize, usize) -> Vec<Inline> + Send + Sync>),
 }
@@ -531,6 +641,7 @@ impl SectionContent {
     /// `(page, total)`.
     pub fn resolve(&self, page: usize, total: usize) -> Vec<Inline> {
         match self {
+            Self::RunningTitle => Vec::new(),
             Self::Text(s) => vec![Inline::new(s.clone())],
             Self::Spans(spans) => spans.clone(),
             Self::PageCounter(f) => f(page, total),
@@ -541,6 +652,7 @@ impl SectionContent {
 impl Clone for SectionContent {
     fn clone(&self) -> Self {
         match self {
+            Self::RunningTitle => Self::RunningTitle,
             Self::Text(s) => Self::Text(s.clone()),
             Self::Spans(spans) => Self::Spans(spans.clone()),
             Self::PageCounter(f) => Self::PageCounter(Arc::clone(f)),
@@ -551,6 +663,7 @@ impl Clone for SectionContent {
 impl std::fmt::Debug for SectionContent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::RunningTitle => f.write_str("RunningTitle"),
             Self::Text(s) => f.debug_tuple("Text").field(s).finish(),
             Self::Spans(spans) => f.debug_tuple("Spans").field(spans).finish(),
             Self::PageCounter(_) => f.debug_tuple("PageCounter").field(&"<fn>").finish(),

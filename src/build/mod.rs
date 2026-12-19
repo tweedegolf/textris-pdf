@@ -762,8 +762,20 @@ impl Textris {
         source: &str,
         options: &crate::markdown::ParseOptions,
     ) -> Result<&mut Self, crate::markdown::MarkdownParseError> {
+        self.push_markdown_with_slots(source, options, Default::default())
+    }
+
+    /// Insert prebuilt blocks at top-level `@slot(name)` lines. Each supplied
+    /// name must occur exactly once. On error the document stays unchanged.
+    #[cfg(feature = "markdown-parser")]
+    pub fn push_markdown_with_slots(
+        &mut self,
+        source: &str,
+        options: &crate::markdown::ParseOptions,
+        slots: std::collections::BTreeMap<&str, Vec<Block>>,
+    ) -> Result<&mut Self, crate::markdown::MarkdownParseError> {
         let (front_matter, blocks, source_lines) =
-            crate::markdown::parse::parse_document(source, options, &self.doc.theme)?;
+            crate::markdown::parse::parse_document(source, options, &self.doc.theme, slots)?;
         if let Some(front_matter) = front_matter {
             front_matter.apply(&mut self.doc);
         }

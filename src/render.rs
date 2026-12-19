@@ -66,6 +66,8 @@ use crate::{
 pub enum RenderError {
     /// A configured budget was exhausted before a complete PDF was available.
     Limit(LimitError),
+    /// A fixed sheet or row cannot be printed at its requested dimensions.
+    InvalidForm(Warning),
     /// The theme's page width or height is not a positive, finite size.
     InvalidPageSize { width: f32, height: f32 },
     /// krilla failed to serialize the document, most commonly a validation
@@ -78,6 +80,7 @@ pub enum RenderError {
 impl fmt::Display for RenderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidForm(issue) => issue.fmt(f),
             Self::Limit(error) => error.fmt(f),
             Self::InvalidPageSize { width, height } => {
                 write!(f, "invalid page size: {width} x {height} pt")
@@ -208,6 +211,17 @@ pub fn render_many_with_diagnostics(
     if parts.is_empty() {
         return Err(RenderError::NoDocuments);
     }
+    // Check every part before serializing any of them.
+    for part in parts {
+        if let Some(issue) = part.layout.warnings.iter().find(|w| {
+            matches!(
+                w,
+                Warning::InvalidSheet { .. } | Warning::RowOverflow { .. }
+            )
+        }) {
+            return Err(RenderError::InvalidForm(*issue));
+        }
+    }
     let configuration = ConfigurationBuilder::new()
         .with_archival_validator(Archival::A2_A)
         .with_accessibility_validator(Accessibility::UA1)
@@ -237,7 +251,7 @@ pub fn render_many_with_diagnostics(
 
         let total = layout.pages.len();
         let theme = &document.theme;
-        // Chrome is shaped here, in the document's language like its body.
+        // Chrome is shaped here, in the document’s language like its body.
         warnings.extend(layout.warnings.iter().copied());
         let mut painter = Painter {
             fonts: Shaper::new(fonts, document.language.as_deref()),
@@ -246,6 +260,7 @@ pub fn render_many_with_diagnostics(
         let header_baseline = theme.page.content_top() - theme.page.header_offset;
         let footer_baseline = theme.page.content_bottom() + theme.page.footer_offset;
 
+        let titles = layout.running_titles();
         for (index, page) in layout.pages.iter().enumerate() {
             let settings = PageSettings::from_wh(theme.page.width, theme.page.height).ok_or(
                 RenderError::InvalidPageSize {
@@ -262,6 +277,7 @@ pub fn render_many_with_diagnostics(
                 &mut painter,
                 theme,
                 &document.header,
+                titles[index],
                 header_baseline,
                 page_number,
                 total,
@@ -275,6 +291,7 @@ pub fn render_many_with_diagnostics(
                 &mut painter,
                 theme,
                 &document.footer,
+                titles[index],
                 footer_baseline,
                 page_number,
                 total,
@@ -365,7 +382,9 @@ fn draw_element(
     match element {
         Element::Text(text) => match text.tag {
             Tagging::Content(node) => {
-                let id = surface.start_tagged(ContentTag::Span(SpanTag::empty()));
+                let id = surface.start_tagged(ContentTag::Span(
+                    SpanTag::empty().with_actual_text(text.actual_text.as_deref()),
+                ));
                 draw_text(surface, painter, text);
                 surface.end_tagged();
                 idents[node].push(id);
@@ -560,6 +579,7 @@ fn draw_chrome(
     painter: &mut Painter,
     theme: &Theme,
     chrome: &Chrome,
+    title: &str,
     baseline: f32,
     page: usize,
     total: usize,
@@ -578,7 +598,10 @@ fn draw_chrome(
             None
         }
         .unwrap_or(theme.font_size.chrome);
-        let mut spans = content.resolve(page, total);
+        let mut spans = match content {
+            crate::model::SectionContent::RunningTitle => vec![Inline::new(title)],
+            _ => content.resolve(page, total),
+        };
         for span in &mut spans {
             if let Some(width) = &mut span.fill_in {
                 let allowed = width.max(0.).min(geometry.content_width().max(0.));
@@ -774,6 +797,12 @@ fn to_tag_kind(tag: &StructTag) -> TagKind {
         StructTag::Table => Tag::Table.into(),
         StructTag::TableRow => Tag::TR.into(),
         StructTag::TableHeaderCell(scope) => Tag::TH(*scope).into(),
+        StructTag::SpanningHeader { rows, columns } => {
+            Tag::TH(krilla::tagging::TableHeaderScope::Column)
+                .with_row_span(std::num::NonZeroU32::new(*rows))
+                .with_col_span(std::num::NonZeroU32::new(*columns))
+                .into()
+        }
         StructTag::TableCell => Tag::TD.into(),
     }
 }

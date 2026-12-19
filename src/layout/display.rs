@@ -65,6 +65,25 @@ pub struct Layout {
     pub block_tops: Vec<f32>,
 }
 
+impl Layout {
+    /// One running title per page. The first chapter on a page wins.
+    /// A page without a new chapter inherits the last preceding chapter.
+    pub fn running_titles(&self) -> Vec<&str> {
+        let mut titles = vec![""; self.pages.len()];
+        let mut chapters = self.outline.iter().filter(|h| h.level == 1).peekable();
+        let mut current = "";
+        for (page, title) in titles.iter_mut().enumerate() {
+            let mut first = None;
+            while let Some(h) = chapters.next_if(|h| h.page_index <= page) {
+                current = h.running_title.as_deref().unwrap_or(&h.title);
+                first.get_or_insert(current);
+            }
+            *title = first.unwrap_or(current);
+        }
+        titles
+    }
+}
+
 impl std::ops::Deref for Layout {
     type Target = [Page];
 
@@ -130,6 +149,8 @@ pub struct TextElement {
     /// Shaped glyphs, shared with the shaping cache (see [`crate::fonts::Shaped`]).
     pub glyphs: Arc<[KrillaGlyph]>,
     pub text: String,
+    /// Logical text for a shortened cell or a typeset fraction.
+    pub actual_text: Option<String>,
     /// Where this run belongs in the logical structure.
     pub tag: Tagging,
 }
@@ -159,6 +180,8 @@ pub enum StructTag {
     TableRow,
     /// A header cell, scoped to its row and/or column.
     TableHeaderCell(TableHeaderScope),
+    /// Column heading spanning the indicated number of rows and columns.
+    SpanningHeader { rows: u32, columns: u32 },
     /// A data cell.
     TableCell,
 }
@@ -180,6 +203,8 @@ pub enum StructNode {
 /// and vertical position it should jump to.
 #[derive(Debug, Clone)]
 pub struct OutlineEntry {
+    /// Short form for a running header or footer.
+    pub running_title: Option<String>,
     pub level: u8,
     pub title: String,
     pub page_index: usize,

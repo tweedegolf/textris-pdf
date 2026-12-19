@@ -73,8 +73,8 @@ impl fmt::Display for LimitError {
 
 impl std::error::Error for LimitError {}
 
-/// Nonfatal adjustments. Each kind appears at most once per output, even
-/// when a header repeats on thousands of pages.
+/// Layout diagnostics, deduplicated per output. PDF rendering rejects
+/// [`Self::RowOverflow`] and [`Self::InvalidSheet`] to protect fixed forms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum Warning {
@@ -94,6 +94,14 @@ pub enum Warning {
     ColumnsStacked,
     /// Repeating the table header would leave too little room for a body row.
     HeaderNotRepeated,
+    /// Content exceeded an exact row height. Positions are one-based.
+    RowOverflow {
+        block: usize,
+        row: usize,
+        column: usize,
+    },
+    /// A fixed sheet could not be placed intact at this one-based block index.
+    InvalidSheet { block: usize },
     /// Word export kept the contents of a deeply nested box without another table.
     BoxFlattened,
 }
@@ -111,6 +119,18 @@ impl fmt::Display for Warning {
             Self::FillInConstrained => "A writing field was shortened to fit.",
             Self::ColumnsStacked => "Columns were stacked to fit the page.",
             Self::HeaderNotRepeated => "A table header was too tall to repeat.",
+            Self::InvalidSheet { block } => {
+                return write!(
+                    f,
+                    "fixed sheet at block {block} cannot fit its page geometry"
+                );
+            }
+            Self::RowOverflow { block, row, column } => {
+                return write!(
+                    f,
+                    "block {block}, row {row}, column {column} exceeds the fixed row height"
+                );
+            }
             Self::BoxFlattened => "Deeply nested callouts share an outer box.",
         })
     }
@@ -146,6 +166,20 @@ pub(crate) fn check_document(doc: &Document, mut remaining: Limits) -> Result<Li
         charge(&mut left.max_items, blocks.len(), LimitError::Items)?;
         for block in blocks {
             match block {
+                Block::Sheet { body, bottom } => {
+                    visit(body, depth + 1, left)?;
+                    visit(bottom, depth + 1, left)?;
+                }
+                Block::Styled { block, style } => {
+                    if let Some(title) = &style.running_title {
+                        text(left, title)?;
+                    }
+                    if let Some(n) = &style.numbering {
+                        text(left, &n.prefix)?;
+                        text(left, &n.suffix)?;
+                    }
+                    visit(std::slice::from_ref(block), depth + 1, left)?
+                }
                 Block::Paginated { block, .. } => {
                     visit(std::slice::from_ref(block), depth + 1, left)?
                 }
@@ -175,7 +209,14 @@ pub(crate) fn check_document(doc: &Document, mut remaining: Limits) -> Result<Li
                         runs(&item.content, left)?;
                     }
                 }
-                Block::Table(table) => {
+                Block::Table(table)
+                | Block::GroupedTable(crate::model::GroupedTable { table, .. }) => {
+                    if let Block::GroupedTable(grouped) = block {
+                        charge(&mut left.max_items, grouped.groups.len(), LimitError::Items)?;
+                        for group in &grouped.groups {
+                            text(left, &group.title)?;
+                        }
+                    }
                     let slots = table.columns().max(1).saturating_mul(
                         table
                             .rows
@@ -204,7 +245,7 @@ pub(crate) fn check_document(doc: &Document, mut remaining: Limits) -> Result<Li
             match slot {
                 SectionContent::Text(s) => text(&mut remaining, s)?,
                 SectionContent::Spans(spans) => runs(spans, &mut remaining)?,
-                SectionContent::PageCounter(_) => {}
+                SectionContent::RunningTitle | SectionContent::PageCounter(_) => {}
             }
         }
     }

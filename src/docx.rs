@@ -214,7 +214,12 @@ impl Writer {
         let mut pending: Vec<_> = blocks.iter().rev().collect();
         while let Some(block) = pending.pop() {
             sink = match block {
-                Block::Paginated { block, .. } => {
+                Block::Sheet { body, bottom } => {
+                    pending.extend(bottom.iter().rev());
+                    pending.extend(body.iter().rev());
+                    continue;
+                }
+                Block::Styled { block, .. } | Block::Paginated { block, .. } => {
                     pending.push(block);
                     continue;
                 }
@@ -234,6 +239,9 @@ impl Writer {
                     self.text_paragraph(inlines, theme.font_size.body, false, false, palette)
                         .line_spacing(block_spacing(theme)),
                 ),
+                Block::GroupedTable(grouped) => {
+                    sink.push_table(self.build_table(&grouped.flat(), theme))
+                }
                 Block::Table(table) => sink.push_table(self.build_table(table, theme)),
                 Block::TaskList(items) => items.iter().fold(sink, |sink, item| {
                     let marker = if item.checked {
@@ -549,6 +557,7 @@ impl Writer {
                 .iter()
                 .map(|inline| self.build_run(inline, size, false, false, palette))
                 .collect(),
+            SectionContent::RunningTitle => Vec::new(),
             SectionContent::PageCounter(_) => vec![
                 field_run(InstrText::PAGE(InstrPAGE::new()), size),
                 Run::new().add_text(" / ").size(half_points(size)),
@@ -588,7 +597,7 @@ fn column_metrics(table: &Table, column: usize, size: f32, has_header: bool) -> 
                 (w, w)
             }
             Cell::Checkbox(_) => (size, size),
-            Cell::Blank | Cell::Spacer(_) => (0.0, 0.0),
+            Cell::Digits(..) | Cell::Blank | Cell::Spacer(_) => (0.0, 0.0),
         };
         min = min.max(cell_min);
         natural = natural.max(cell_natural);

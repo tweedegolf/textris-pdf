@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use harfrust::{Buffer, Direction, Language, ShapeOptions, ShaperFont, Tag as HrTag};
+use harfrust::{Buffer, Direction, Feature, Language, ShapeOptions, ShaperFont, Tag as HrTag};
 use krilla::text::{Font, Glyph, GlyphId, KrillaGlyph, Tag as KrillaTag};
 use read_fonts::{
     TableProvider,
@@ -124,6 +124,8 @@ const CACHE_MAX_TEXT: usize = 32;
 /// The number of memoized shapings at which the cache starts over.
 const CACHE_CAPACITY: usize = 16_384;
 
+type ShapeCache = HashMap<(Option<Language>, Option<[u8; 4]>), HashMap<String, Shaped>>;
+
 /// A single loaded font face: the krilla font used for drawing plus a parsed
 /// `read-fonts` instance (with variations applied) used for shaping.
 pub(super) struct Face {
@@ -133,9 +135,9 @@ pub(super) struct Face {
     font: model::Font,
     /// Memoized shaping results; documents shape the same short runs many
     /// times. Bounded by [`CACHE_MAX_TEXT`] and [`CACHE_CAPACITY`]: a face
-    /// lives as long as the process does. Keyed by language first: the same
-    /// text can shape differently in another one.
-    cache: Mutex<HashMap<Option<Language>, HashMap<String, Shaped>>>,
+    /// lives as long as the process does. Language and OpenType settings
+    /// affect the glyphs and advances for otherwise identical text.
+    cache: Mutex<ShapeCache>,
     units_per_em: f32,
     /// Ascender, normalized by units-per-em (positive, above baseline).
     pub(super) ascender: f32,
@@ -200,13 +202,23 @@ impl Face {
     /// Shape `text`, read as being in `language` (which selects the font's
     /// language-specific forms, where it has any).
     pub(super) fn shape(&self, text: &str, language: &Option<Language>) -> Shaped {
+        self.shape_with_feature(text, language, None)
+    }
+
+    pub(super) fn shape_with_feature(
+        &self,
+        text: &str,
+        language: &Option<Language>,
+        feature: Option<[u8; 4]>,
+    ) -> Shaped {
+        let key = (language.clone(), feature);
         let cached = text.len() <= CACHE_MAX_TEXT;
         if cached
             && let Some(hit) = self
                 .cache
                 .lock()
                 .unwrap()
-                .get(language)
+                .get(&key)
                 .and_then(|shaped| shaped.get(text))
         {
             return hit.clone();
@@ -221,10 +233,11 @@ impl Face {
 
         // Only fails on API misuse: a reshaped buffer, an unset direction or a
         // mismatched plan, none of which can happen here.
+        let feature = feature.map(|tag| Feature::new(HrTag::new(&tag), 1, ..));
         harfrust::shape(
             &ShaperFont::new(&self.font),
             &mut buffer,
-            ShapeOptions::new(),
+            ShapeOptions::new().features(feature.as_slice()),
         )
         .expect("fresh left-to-right buffer always shapes");
         let positions = buffer.glyph_positions();
@@ -267,7 +280,7 @@ impl Face {
                 cache.clear();
             }
             cache
-                .entry(language.clone())
+                .entry(key)
                 .or_default()
                 .insert(text.to_owned(), shaped.clone());
         }
@@ -361,6 +374,18 @@ fn apply_metric_delta(font: &Tables, coords: &[NormalizedCoord], tag: &[u8; 4], 
 mod tests {
     use super::{CACHE_CAPACITY, CACHE_MAX_TEXT};
     use crate::fonts::test_fonts;
+
+    #[test]
+    fn proportional_figures_do_not_change_cached_default_digits() {
+        let fonts = test_fonts();
+        let face = &fonts.regular;
+        let normal = face.shape("110", &None).advance;
+        let proportional = face
+            .shape_with_feature("110", &None, Some(*b"pnum"))
+            .advance;
+        assert!(proportional < normal);
+        assert_eq!(face.shape("110", &None).advance, normal);
+    }
 
     #[test]
     fn the_shape_cache_is_bounded() {

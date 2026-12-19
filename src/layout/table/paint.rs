@@ -24,7 +24,10 @@ impl Engine<'_> {
     ) -> LayoutResult {
         let (xs, widths) = (&grid.xs, grid.widths);
         let (top, height) = (self.y, fragment.height);
-        self.decorate_row(grid, top, height, style)?;
+        self.decorate_row(grid, row, top, height, style)?;
+        if let Some(band) = &row.band {
+            self.paint_band(band, grid, top, style, &tags[widths.len()..])?;
+        }
         for (c, lines) in fragment.lines.iter().enumerate() {
             self.current_tag = tags[c];
             match row.cells.get(c) {
@@ -41,10 +44,16 @@ impl Engine<'_> {
             }
             let size = style.size(c);
             let mut y = if fragment.first && fragment.last {
-                self.cell_text_top(top, height, lines.len(), style, size)
+                let offset = row
+                    .band
+                    .as_ref()
+                    .filter(|b| b.grouped[c])
+                    .map_or(0., |b| b.height);
+                self.cell_text_top(top + offset, height - offset, lines.len(), style, size)
             } else {
                 top + style.inset_y
             };
+            let start = self.page().elements.len();
             for line in *lines {
                 let x = self.line_x(line, c, xs, widths, style);
                 self.draw_line(
@@ -55,6 +64,19 @@ impl Engine<'_> {
                     style.cell(c).color.unwrap_or(self.theme.palette.text),
                 )?;
                 y += row.content[c].advance;
+            }
+            if row.content[c].shortened {
+                // Emit the accessible value just once, even across runs.
+                let mut full = fragment.first.then(|| {
+                    let mut text = crate::model::plain_text(row.cells[c].inlines());
+                    text.retain(|c| !crate::layout::invalid_pdf_char(c));
+                    text
+                });
+                for element in &mut self.page().elements[start..] {
+                    if let Element::Text(run) = element {
+                        run.actual_text = Some(full.take().unwrap_or_default());
+                    }
+                }
             }
         }
         self.y += height;
@@ -90,6 +112,7 @@ impl Engine<'_> {
     fn decorate_row(
         &mut self,
         grid: &Grid,
+        row: &Row,
         top: f32,
         height: f32,
         style: &RowStyle,
@@ -107,9 +130,8 @@ impl Engine<'_> {
                 fill,
             })?;
         }
-        let Some(format) = style.format else {
-            return Ok(());
-        };
+        let defaults = crate::theme::RowFormat::default();
+        let format = style.format.unwrap_or(&defaults);
         for c in 0..columns {
             if let Some(fill) = style.cell(c).background {
                 self.push(Element::Rect {
@@ -128,13 +150,23 @@ impl Engine<'_> {
             if c > 0
                 && let Some(rule) = format.separators
             {
-                self.push(rule_element(rule, (x, top), (x, top + height)))?;
+                let offset = row
+                    .band
+                    .as_ref()
+                    .filter(|b| b.interior[c])
+                    .map_or(0., |b| b.height);
+                self.push(rule_element(rule, (x, top + offset), (x, top + height)))?;
             }
             if let Some(rule) = cell.center_rule {
                 let y = top + height / 2.;
                 self.push(rule_element(rule, (x, y), (x + widths[c], y)))?;
             }
-            if let Some((n, rule)) = cell.subdivisions {
+            let guides = match row.cells.get(c) {
+                Some(Cell::Digits(n, rule)) => Some((*n, *rule)),
+                Some(Cell::Blank) | None => cell.subdivisions,
+                _ => None,
+            };
+            if let Some((n, rule)) = guides {
                 for j in 1..n {
                     let at = x + widths[c] * f32::from(j) / f32::from(n);
                     self.push(rule_element(rule, (at, top), (at, top + height)))?;

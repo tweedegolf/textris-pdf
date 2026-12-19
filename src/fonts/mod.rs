@@ -256,6 +256,17 @@ impl<'a> Shaper<'a> {
         self.fonts.face(style).shape(text, &self.language)
     }
 
+    pub(crate) fn shape_with_feature(
+        &self,
+        style: Style,
+        text: &str,
+        feature: Option<[u8; 4]>,
+    ) -> Shaped {
+        self.fonts
+            .face(style)
+            .shape_with_feature(text, &self.language, feature)
+    }
+
     /// See [`Fonts::measure`].
     pub(crate) fn measure(&self, style: Style, text: &str, size: f32) -> f32 {
         self.shape(style, text).width(size)

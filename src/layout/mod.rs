@@ -9,6 +9,8 @@
 //! corner and y grows downward. All values are in points.
 
 mod display;
+#[cfg(test)]
+mod forms;
 mod list;
 mod measure;
 mod pagination;
@@ -28,6 +30,7 @@ pub use display::{
 };
 
 use measure::{Body, Flow, Measured, Paragraph};
+use pagination::FlowContext;
 use std::collections::BTreeSet;
 
 use crate::{
@@ -358,27 +361,50 @@ impl<'a> Engine<'a> {
         }
         let right = self.right;
         self.right = self.left + block.width;
+        if let Some(style) = block.style {
+            self.y += style.space_above.unwrap_or_default();
+            if let Some(rule) = style.rule_above {
+                self.horizontal_rule(rule)?;
+            }
+            self.y += style.rule_gap_above.unwrap_or_default();
+        }
         match &block.body {
-            Body::Text(text) => self.layout_display(text)?,
+            Body::Sheet { body, bottom } => self.layout_sheet(body, bottom)?,
+            Body::Text(text) => {
+                self.layout_display(text, block.style.and_then(|s| s.running_title.as_deref()))?
+            }
             Body::Rule(rule) => {
                 self.ensure(0.)?;
-                self.push(rule_element(
-                    *rule,
-                    (self.left, self.y),
-                    (self.right, self.y),
-                ))?;
+                self.horizontal_rule(*rule)?;
             }
-            Body::Space => self.y += block.height,
+            Body::Space => self.y += block.content_height(),
             Body::Table(table) => self.layout_table(table, attached)?,
             Body::List(list) => self.layout_list(list)?,
             Body::Box(style, flow) => self.layout_box(style, flow)?,
-            Body::Columns { groups, step } => self.layout_columns(groups, *step, block.height)?,
+            Body::Columns { groups, step } => {
+                self.layout_columns(groups, *step, block.content_height())?
+            }
+        }
+        if let Some(style) = block.style {
+            self.y += style.rule_gap_below.unwrap_or_default();
+            if let Some(rule) = style.rule_below {
+                self.horizontal_rule(rule)?;
+            }
+            self.y += style.space_below.unwrap_or_default();
         }
         self.right = right;
         Ok(())
     }
 
-    fn layout_display(&mut self, text: &Paragraph) -> LayoutResult {
+    fn horizontal_rule(&mut self, rule: crate::theme::Rule) -> LayoutResult {
+        self.push(rule_element(
+            rule,
+            (self.left, self.y),
+            (self.right, self.y),
+        ))
+    }
+
+    fn layout_display(&mut self, text: &Paragraph, running_title: Option<&str>) -> LayoutResult {
         let tag = match &text.heading {
             Some((level, title)) => StructTag::Heading {
                 level: *level,
@@ -391,6 +417,7 @@ impl<'a> Engine<'a> {
             self.layout_paragraph(&text.lines, text.size, text.align, self.theme.palette.text)?;
         if let Some((level, title)) = &text.heading {
             self.outline.push(OutlineEntry {
+                running_title: running_title.map(str::to_owned),
                 level: *level,
                 title: title.clone(),
                 page_index: start,
@@ -422,6 +449,9 @@ impl<'a> Engine<'a> {
     /// The uniform font size of a block's text lines, when the block is flowing
     /// text (a heading or a paragraph). Other blocks return `None`.
     fn text_size(&self, block: &Block) -> Option<f32> {
+        if let Some(text) = block.presentation().and_then(|s| s.text) {
+            return Some(text.resolve(self.theme).0);
+        }
         match block.inner() {
             Block::Heading { level, .. } => Some(self.theme.font_size.heading(*level)),
             Block::Display { style, .. } => Some(style.resolve(self.theme).0),
@@ -478,7 +508,7 @@ impl<'a> Engine<'a> {
         self.bottom -= style.padding_y + style.margin_y;
         self.y = box_top + style.padding_y;
         self.structure.open(StructTag::Div);
-        self.place_flow(flow, false, true)?;
+        self.place_flow(flow, FlowContext::Box)?;
         self.structure.close();
         self.left = saved_left;
         self.right = saved_right;
@@ -533,7 +563,7 @@ impl<'a> Engine<'a> {
                 self.left = left + index as f32 * step;
                 self.y = top;
             }
-            self.place_flow(group, false, false)?;
+            self.place_flow(group, FlowContext::Nested)?;
         }
         self.left = left;
         if step.is_some() {

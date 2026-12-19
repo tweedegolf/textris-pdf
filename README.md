@@ -502,6 +502,44 @@ or put `Block::VerticalFill` before a bottom-aligned total. Columns that
 exceed one page stack at full width. Markdown and DOCX exports preserve
 the column content in reading order and omit print-only rules and fill.
 
+### Named styles and fixed sheets
+
+Register a `TableStyle` in `theme.table_styles` or a `BlockStyle` in
+`theme.block_styles`. Put the name immediately above the block in Markdown.
+
+```markdown
+{ style = question, numbered, label = inspection }
+# What did you find?
+
+{ style = observations }
+| Location | Count |
+| --- | ---: |
+| Entrance | 12 |
+```
+
+- A styled heading keeps its level, label and source position. Use
+  `BlockStyle::numbering` for custom prefixes or a counter restart.
+  `SectionContent::RunningTitle` follows the first H1 on the page and
+  accepts a shorter title via `BlockStyle::running_title`.
+- A named fixed table with custom column widths checks the header and
+  column count. Use `RowFormat::height` for an exact height including
+  padding. Use `CellStyle::max_lines` only where a visible ellipsis is
+  acceptable. The full value stays in the PDF's accessible text.
+- `CellStyle::subdivisions` divides blank cells into digit boxes.
+  `Cell::Digits` sets a single field explicitly. For a second header tier,
+  wrap a table with `GroupedTable::new` and supply the column ranges.
+- Set `CellStyle::font_feature` to `Some(*b"tnum")` for tabular figures
+  in numeric columns. Set `fractions` to typeset values such as `17⁄20`
+  with a raised numerator and lowered denominator.
+- Build a fixed page with `Block::Sheet { body, bottom }`. The two regions
+  move together, with the bottom region aligned to the lower margin.
+  PDF rendering returns `RenderError::InvalidForm` if a fixed row overflows
+  or a sheet cannot fit. Inspect layout warnings for positions.
+
+A template can reserve a place for Rust-built blocks with a standalone
+`@slot(name)`. See [assembling a form](docs/markdown-parser.md#assembling-a-form)
+for the single-use insertion API.
+
 ## Limits and diagnostics
 
 `Textris::render`, `Bundle::render` and `Textris::to_docx` use the default

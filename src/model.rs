@@ -118,7 +118,7 @@ fn number_headings(
     ref_style: RefStyle,
 ) {
     for block in blocks {
-        match block {
+        match block.inner_mut() {
             Block::Heading {
                 level,
                 content,
@@ -162,7 +162,7 @@ fn number_headings(
 /// number or a quoted title, per the pass that built `refs`).
 fn resolve_refs_in_blocks(blocks: &mut [Block], refs: &HashMap<String, String>) {
     for block in blocks {
-        match block {
+        match block.inner_mut() {
             Block::Heading { content, .. } | Block::Paragraph(content) => {
                 resolve_refs_in_inlines(content, refs)
             }
@@ -189,6 +189,7 @@ fn resolve_refs_in_blocks(blocks: &mut [Block], refs: &HashMap<String, String>) 
             }
             Block::Box { content, .. } => resolve_refs_in_blocks(content, refs),
             Block::PageBreak | Block::Spacer(_) => {}
+            Block::Paginated { .. } => unreachable!("unwrapped above"),
         }
     }
 }
@@ -239,12 +240,72 @@ pub enum Block {
         style: BoxStyle,
         content: Vec<Block>,
     },
+    /// PDF pagination preferences. This still counts as a single block
+    /// for the source map, section numbering and structural exports.
+    Paginated {
+        block: Box<Block>,
+        keep_with_next: bool,
+        keep_together: bool,
+    },
     /// An explicit page break: the following content starts on a fresh page.
     PageBreak,
     /// Fixed vertical space of the given height in points. No inter-block gap
     /// is added around a spacer, so it *is* the distance between its
     /// neighbours.
     Spacer(f32),
+}
+
+impl Block {
+    /// The content of a block, ignoring PDF pagination preferences.
+    pub fn inner(&self) -> &Self {
+        match self {
+            Self::Paginated { block, .. } => block.inner(),
+            other => other,
+        }
+    }
+
+    pub(crate) fn inner_mut(&mut self) -> &mut Self {
+        match self {
+            Self::Paginated { block, .. } => block.inner_mut(),
+            other => other,
+        }
+    }
+
+    pub(crate) fn pagination(&self) -> (bool, bool) {
+        match self {
+            Self::Paginated {
+                block,
+                keep_with_next,
+                keep_together,
+            } => {
+                let (next, together) = block.pagination();
+                (next || *keep_with_next, together || *keep_together)
+            }
+            _ => (false, false),
+        }
+    }
+
+    pub(crate) fn with_pagination(self, keep_with_next: bool, keep_together: bool) -> Self {
+        if !keep_with_next && !keep_together {
+            return self;
+        }
+        match self {
+            Self::Paginated {
+                block,
+                keep_with_next: next,
+                keep_together: together,
+            } => Self::Paginated {
+                block,
+                keep_with_next: next || keep_with_next,
+                keep_together: together || keep_together,
+            },
+            block => Self::Paginated {
+                block: Box::new(block),
+                keep_with_next,
+                keep_together,
+            },
+        }
+    }
 }
 
 /// How an [`OrderedList`](Block::OrderedList) numbers its items.

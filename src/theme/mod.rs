@@ -176,7 +176,9 @@ pub struct Spacing {
     pub block: f32,
     /// Leading multiplier: baseline-to-baseline distance as a factor of font size.
     pub line_height: f32,
-    /// Keep-together threshold: a section (heading plus its content) is pushed to
+    /// Optional whole-section policy. Defaults to zero, which protects
+    /// headings with the start of their content. Set to 0.5 to restore
+    /// the previous threshold. A section (heading plus its content) is pushed to
     /// the next page rather than broken, as long as its height does not exceed
     /// this fraction of the page's content height. Taller sections are allowed to
     /// break across pages so they never get stuck.
@@ -202,7 +204,7 @@ impl Default for Spacing {
             },
             block: em(0.75),
             line_height: 1.35,
-            keep_together_max_fraction: 0.5,
+            keep_together_max_fraction: 0.0,
         }
     }
 }

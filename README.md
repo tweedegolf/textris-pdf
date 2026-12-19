@@ -122,9 +122,30 @@ Documents are assembled with [`Textris`](src/build/mod.rs):
 | `bullet_list(items)` | A plain bullet list |
 | `ordered_list(items)` / `ordered_list_with(marker, items)` | A numbered or lettered ordered list |
 | `task_list(items)` | Task list with filled / outlined checkboxes |
+| `keep_with_next()` | Keep the preceding block with the start of the next block in PDF output |
+| `keep_together()` | Keep the preceding block on one page when it fits |
+| `page_break()` | Start a new page after the preceding content |
 | `header_left/center/right(content)` | Running header shown on every page |
 | `footer_left/center/right(content)` | Running footer shown on every page |
 | `title(text)` / `language(tag)` | Document title and language for the PDF metadata (see [Accessibility](#accessibility)) |
+
+Headings stay with the start of their content. Long paragraphs, list items
+and callouts can continue on another page. To keep an introduction with a
+table and keep the table whole when possible, use both controls.
+
+```rust
+use textris_pdf::build::Textris;
+
+let mut doc = Textris::new();
+doc.paragraph("Observed lengths").keep_with_next();
+doc.table(["Species", "Length"], [["Peacock shrimp", "18 cm"]]).keep_together();
+```
+
+The Markdown dialect accepts `{ keep-with-next = true }` and
+`{ keep-together = true }` directly above the relevant blocks. For the
+previous half-page section threshold, set
+`theme.spacing.keep_together_max_fraction = 0.5`. See [pagination](docs/pagination.md)
+for the break rules and examples.
 
 Anywhere text is accepted you can pass a plain `&str` for a regular run, or build
 mixed emphasis with the [`Text`](src/build/text.rs) builder and the `text` / `bold` /

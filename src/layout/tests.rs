@@ -2572,3 +2572,251 @@ fn table_rows_sized_to_the_page_fill_it_exactly() {
         }
     }
 }
+
+// Pagination regressions use hard breaks so individual font widths do not
+// affect the number of lines or the position of a candidate page break.
+fn repeated_lines(letter: &str, count: usize) -> String {
+    vec![letter; count].join("\n")
+}
+
+fn counts_by_page(layout: &Layout, text: &str) -> Vec<usize> {
+    layout
+        .iter()
+        .map(|p| texts(p).iter().filter(|t| t.text == text).count())
+        .collect()
+}
+
+#[test]
+fn section_start_is_stable_across_the_old_half_page_threshold() {
+    let fonts = test_fonts();
+    for n in [26, 27] {
+        let mut doc = Textris::new();
+        doc.paragraph(repeated_lines("F", 36))
+            .h3("Heading")
+            .paragraph(repeated_lines("B", n));
+        let pages = layout(&doc.clone().build(), &fonts);
+        assert_eq!(pages.block_pages, [0, 0, 0]);
+        assert_eq!(counts_by_page(&pages, "B"), [18, n - 18]);
+        doc.theme_mut().spacing.keep_together_max_fraction = 0.5;
+        let old = layout(&doc.build(), &fonts);
+        assert_eq!(old.outline[0].page_index, usize::from(n == 26));
+    }
+}
+
+#[test]
+fn connected_headings_and_spacers_require_visible_content() {
+    let fonts = test_fonts();
+    for n in 49..=55 {
+        let mut doc = Textris::new();
+        doc.paragraph(repeated_lines("F", n))
+            .h3("Parent")
+            .h4("Child")
+            .spacer(5.0)
+            .paragraph(repeated_lines("B", 10));
+        let pages = layout(&doc.build(), &fonts);
+        let page = pages.block_pages[4];
+        assert_eq!(pages.block_pages[1..], [page; 4]);
+        assert_eq!(pages.outline[0].page_index, page);
+        assert!(counts_by_page(&pages, "B")[page] >= 2);
+    }
+}
+
+#[test]
+fn long_list_items_share_paragraph_breaks_and_emit_one_marker() {
+    let fonts = test_fonts();
+    for n in [35, 56, 58] {
+        for kind in ["ordered", "bullet", "task"] {
+            let mut doc = Textris::new();
+            doc.paragraph(repeated_lines("F", 20)).h3("Title");
+            let body = repeated_lines("B", n);
+            match kind {
+                "ordered" => doc.ordered_list([body]),
+                "bullet" => doc.bullet_list([body]),
+                _ => doc.task_list([(false, body)]),
+            };
+            let pages = layout(&doc.build(), &fonts);
+            let first = if n == 35 { 33 } else { 34 };
+            assert_eq!(counts_by_page(&pages, "B"), [first, n - first]);
+            assert_eq!(pages.block_pages, [0, 0, 0]);
+            assert_eq!(pages[0].elements.len(), 20 + 1 + 1 + first);
+            assert_eq!(pages[1].elements.len(), n - first);
+            let body_tags: Vec<_> = pages
+                .iter()
+                .flat_map(texts)
+                .filter(|t| t.text == "B")
+                .map(|t| t.tag)
+                .collect();
+            assert!(matches!(body_tags[0], Tagging::Content(_)));
+            assert!(body_tags.iter().all(|tag| *tag == body_tags[0]));
+        }
+    }
+}
+
+#[test]
+fn callouts_use_remaining_space_and_keep_nested_bookmarks_in_sync() {
+    let fonts = test_fonts();
+    let theme = Theme::default();
+    let mut doc = Textris::new();
+    doc.paragraph(repeated_lines("F", 20))
+        .h3("Title")
+        .boxed(|b| {
+            b.paragraph(repeated_lines("B", 56));
+        });
+    let pages = layout(&doc.build(), &fonts);
+    assert_eq!(pages.block_pages, [0, 0, 0]);
+    // The bottom padding starts at the last descender, so the 33rd
+    // line's trailing leading can share the padding.
+    assert_eq!(counts_by_page(&pages, "B"), [33, 23]);
+    for page in pages.iter() {
+        let (top, bottom) = page
+            .elements
+            .iter()
+            .find_map(|e| match e {
+                Element::Rect { y, h, .. } => Some((*y, y + h)),
+                _ => None,
+            })
+            .unwrap();
+        assert!(bottom <= theme.page.content_bottom() + FIT_EPSILON);
+        for t in texts(page).iter().filter(|t| t.text == "B") {
+            assert!(top <= t.baseline);
+            assert!(
+                t.baseline + fonts.descent(t.style, t.size) + BoxStyle::callout().padding_y
+                    <= bottom + FIT_EPSILON
+            );
+        }
+    }
+    let mut doc = Textris::new();
+    doc.boxed(|b| {
+        b.paragraph(repeated_lines("F", 56))
+            .h3("Inside")
+            .paragraph("Body");
+    });
+    let pages = layout(&doc.build(), &fonts);
+    assert_eq!(pages.outline[0].page_index, 1);
+    assert_eq!(counts_by_page(&pages, "Inside"), [0, 1]);
+    assert_eq!(counts_by_page(&pages, "Body"), [0, 1]);
+    assert_eq!(pages.block_pages, [0]);
+}
+
+#[test]
+fn a_first_row_that_only_fits_without_the_heading_splits() {
+    let fonts = test_fonts();
+    let mut doc = Textris::new();
+    doc.h3("Title").table(["H"], [[repeated_lines("B", 55)]]);
+    let pages = layout(&doc.build(), &fonts);
+    assert_eq!(pages.block_pages, [0, 0]);
+    assert_eq!(counts_by_page(&pages, "B"), [53, 2]);
+    assert_eq!(counts_by_page(&pages, "H"), [1, 1]);
+    assert_eq!(texts(&pages[1])[0].tag, Tagging::Artifact);
+    assert_text_in_bounds(&pages, &Theme::default(), &fonts);
+}
+
+#[test]
+fn a_header_must_leave_room_for_data_to_repeat() {
+    let fonts = test_fonts();
+    let mut doc = Textris::new();
+    doc.table([repeated_lines("H", 56)], [["data"]]);
+    let pages = layout(&doc.build(), &fonts);
+    assert_eq!(counts_by_page(&pages, "H"), [56, 0]);
+    assert_eq!(counts_by_page(&pages, "data"), [0, 1]);
+    assert_text_in_bounds(&pages, &Theme::default(), &fonts);
+}
+
+#[test]
+fn explicit_keeps_combine_and_stop_at_a_forced_break() {
+    let fonts = test_fonts();
+    let mut doc = Textris::new();
+    doc.paragraph(repeated_lines("F", 50))
+        .paragraph("Intro")
+        .keep_with_next()
+        .bullet_list([repeated_lines("B", 10)])
+        .keep_together()
+        .keep_with_next()
+        .paragraph("End")
+        .keep_with_next()
+        .page_break()
+        .paragraph("New");
+    let pages = layout(&doc.build(), &fonts);
+    assert_eq!(pages.block_pages, [0, 1, 1, 1, 2, 2]);
+    assert_eq!(counts_by_page(&pages, "B"), [0, 10, 0]);
+}
+
+#[test]
+fn impossible_keep_allows_a_block_to_start_on_the_current_page() {
+    let fonts = test_fonts();
+    let mut doc = Textris::new();
+    doc.paragraph("F")
+        .boxed(|b| {
+            b.paragraph(repeated_lines("B", 80));
+        })
+        .keep_together();
+    let pages = layout(&doc.build(), &fonts);
+    assert_eq!(pages.block_pages, [0, 0]);
+    assert_eq!(pages.len(), 2);
+    assert_eq!(counts_by_page(&pages, "B").iter().sum::<usize>(), 80);
+}
+
+#[cfg(feature = "markdown-parser")]
+#[test]
+fn markdown_pagination_preserves_source_map_and_section_references() {
+    let fonts = test_fonts();
+    let mut doc = Textris::new();
+    doc.paragraph(repeated_lines("F", 52));
+    let source = r#"{ numbered = true, label = "data", keep-with-next = true }
+### Data
+
+{ keep-with-next = true }
+Details [#data]
+
+{ keep-together = true }
+- One
+- Two
+- Three
+"#;
+    doc.push_markdown(source, &Default::default()).unwrap();
+    assert_eq!(doc.source_map(), &[(1, 1), (2, 4), (3, 7)]);
+    let pages = layout(&doc.build(), &fonts);
+    assert_eq!(pages.block_pages, [0, 1, 1, 1]);
+    assert_eq!(pages.outline[0].title, "1. Data");
+    assert!(texts(&pages[1]).iter().any(|t| t.text == "Details 1"));
+}
+
+#[test]
+fn a_box_heading_and_oversized_first_row_start_together() {
+    let fonts = test_fonts();
+    let mut doc = Textris::new();
+    doc.paragraph(repeated_lines("F", 20)).boxed(|b| {
+        b.h3("Title").table(["H"], [[repeated_lines("B", 54)]]);
+    });
+    let pages = layout(&doc.build(), &fonts);
+    assert_eq!(pages.len(), 2);
+    assert_eq!(pages.block_pages, [0, 0]);
+    assert_eq!(pages.outline[0].page_index, 0);
+    assert!(counts_by_page(&pages, "B")[0] > 0);
+    assert_eq!(counts_by_page(&pages, "B").iter().sum::<usize>(), 54);
+    assert_text_in_bounds(&pages, &Theme::default(), &fonts);
+}
+
+#[test]
+fn callout_split_preference_is_bounded_and_can_be_overridden() {
+    let fonts = test_fonts();
+    let theme = Theme::default();
+    let capacity = theme.page.content_bottom() - theme.page.content_top();
+    let line = theme.font_size.body * theme.spacing.line_height;
+    let padding = 2.0 * BoxStyle::callout().padding_y;
+    for (available, keep, page) in [(2.0, false, 1), (4.0, false, 0), (4.0, true, 1)] {
+        let mut doc = Textris::new();
+        doc.paragraph("F")
+            .spacer(capacity - (1.0 + available) * line - padding)
+            .boxed(|b| {
+                b.paragraph(repeated_lines("B", 8));
+            });
+        if keep {
+            doc.keep_together();
+        }
+        let pages = layout(&doc.build(), &fonts);
+        assert_eq!(pages.block_pages[2], page);
+        assert_eq!(counts_by_page(&pages, "B").iter().sum::<usize>(), 8);
+        assert_eq!(pages.len(), 2);
+    }
+}

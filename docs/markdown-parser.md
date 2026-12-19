@@ -57,6 +57,6 @@ live. The `.md` extension mapping makes the safe escaper the default.
 `to_markdown` stays GFM-for-display. The parser accepts its output, and a test
 asserts the block structure and text survive; heading numbering, section-ref
 resolution, fill-in widths, ordered-list marker style, table styles beyond
-alignment, box styles, colors, page breaks and spacers are known-lossy. An
+alignment, box styles, colors, pagination preferences, page breaks and spacers are known-lossy. An
 opt-in `to_dialect_markdown` emitting attribute lines would close that gap;
 no consumer needs it today.

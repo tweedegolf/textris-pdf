@@ -10,6 +10,7 @@
 
 mod display;
 mod list;
+mod pagination;
 mod table;
 #[cfg(feature = "docx")]
 pub(crate) use table::distribute_columns;
@@ -46,7 +47,7 @@ const FIT_EPSILON: f32 = 0.01;
 pub fn layout(document: &Document, fonts: &Fonts) -> Layout {
     let mut engine = Engine::new(fonts, &document.theme);
     engine.fonts = Shaper::new(fonts, document.language.as_deref());
-    engine.layout_document(document);
+    engine.layout_flow(&document.blocks, false);
     Layout {
         pages: engine.pages,
         structure: engine.structure.roots,
@@ -112,7 +113,7 @@ enum Kind {
 }
 
 fn kind_of(block: &Block) -> Kind {
-    match block {
+    match block.inner() {
         Block::Heading { level, .. } => Kind::Heading(*level),
         Block::Spacer(_) => Kind::Spacer,
         _ => Kind::Other,
@@ -131,6 +132,9 @@ struct Engine<'a> {
     pages: Vec<Page>,
     /// Current vertical pen position (distance from the top of the page).
     y: f32,
+    /// Available region, narrowed vertically by callout padding.
+    top: f32,
+    bottom: f32,
     /// Left edge of the current content region. Normally the page's content
     /// margin, but narrowed while laying out the inside of a box.
     left: f32,
@@ -158,6 +162,8 @@ impl<'a> Engine<'a> {
             theme,
             pages: vec![Page::default()],
             y: theme.page.content_top(),
+            top: theme.page.content_top(),
+            bottom: theme.page.content_bottom(),
             left: theme.page.content_left(),
             right: theme.page.content_right(),
             structure: StructureBuilder::default(),
@@ -188,11 +194,11 @@ impl<'a> Engine<'a> {
     /// record is patched to where the block really landed: the top of the
     /// next page ([`ensure`](Self::ensure) breaks exactly one page at a time,
     /// with content following immediately).
-    fn layout_top_level_block(&mut self, block: &Block) {
+    fn layout_top_level_block(&mut self, block: &Block, attached: bool) {
         let page = self.pages.len() - 1;
         let elements = self.pages[page].elements.len();
         self.record_block_start();
-        self.layout_block(block);
+        self.layout_block(block, attached);
         if self.pages.len() - 1 > page && self.pages[page].elements.len() == elements {
             *self.block_pages.last_mut().expect("just recorded") = page + 1;
             *self.block_tops.last_mut().expect("just recorded") = self.theme.page.content_top();
@@ -214,14 +220,13 @@ impl<'a> Engine<'a> {
 
     fn new_page(&mut self) {
         self.pages.push(Page::default());
-        self.y = self.theme.page.content_top();
+        self.y = self.top;
     }
 
     /// Whether `height` no longer fits on the current page *and* breaking to a
     /// fresh page could help (we are not already at the top of one).
     fn needs_break(&self, height: f32) -> bool {
-        let page = &self.theme.page;
-        self.y + height > page.content_bottom() + FIT_EPSILON && self.y > page.content_top()
+        self.y + height > self.bottom + FIT_EPSILON && self.y > self.top
     }
 
     /// Break to a new page if `height` would not fit (see
@@ -254,42 +259,7 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn layout_document(&mut self, document: &Document) {
-        let blocks = &document.blocks;
-        let mut prev: Option<Kind> = None;
-        let mut i = 0;
-        while i < blocks.len() {
-            if matches!(blocks[i], Block::PageBreak) {
-                self.force_page_break();
-                // Recorded after the break, so a cursor sitting on the
-                // `@pagebreak` maps to the page it opens rather than the one
-                // it closes.
-                self.record_block_start();
-                prev = None;
-                i += 1;
-            } else if matches!(blocks[i], Block::Heading { .. }) {
-                // Group the heading with everything up to the next heading or
-                // page break, so the section can be kept together across page
-                // breaks.
-                let start = i;
-                i += 1;
-                while i < blocks.len()
-                    && !matches!(blocks[i], Block::Heading { .. } | Block::PageBreak)
-                {
-                    i += 1;
-                }
-                prev = Some(self.layout_section(&blocks[start..i], prev));
-            } else {
-                let cur = kind_of(&blocks[i]);
-                self.y += self.gap_before(prev, cur);
-                self.layout_top_level_block(&blocks[i]);
-                prev = Some(cur);
-                i += 1;
-            }
-        }
-    }
-
-    fn layout_block(&mut self, block: &Block) {
+    fn layout_block(&mut self, block: &Block, attached: bool) {
         let text_color = self.theme.palette.text;
         match block {
             Block::Heading { level, content, .. } => {
@@ -304,25 +274,23 @@ impl<'a> Engine<'a> {
                     level: *level,
                     title: title.clone(),
                 });
-                // The heading is drawn at the current page and pen (sections
-                // are pre-fitted by `layout_section`): capture them for the
-                // bookmark.
+                self.current_tag = Tagging::Content(id);
+                let (page_index, y) = self.layout_paragraph(content, size, true, false, text_color);
                 self.outline.push(OutlineEntry {
                     level: *level,
                     title,
-                    page_index: self.pages.len() - 1,
-                    y: self.y,
+                    page_index,
+                    y,
                 });
-                self.current_tag = Tagging::Content(id);
-                self.layout_paragraph(content, size, true, false, text_color)
             }
             Block::Paragraph(inlines) => {
                 let size = self.theme.font_size.body;
                 let id = self.structure.leaf(StructTag::Paragraph);
                 self.current_tag = Tagging::Content(id);
-                self.layout_paragraph(inlines, size, false, false, text_color)
+                self.layout_paragraph(inlines, size, false, false, text_color);
             }
-            Block::Table(table) => self.layout_table(table),
+            Block::Table(table) => self.layout_table(table, attached),
+            Block::Paginated { .. } => unreachable!("layout_flow unwraps blocks"),
             Block::TaskList(items) => self.layout_task_list(items),
             Block::BulletList(items) => self.layout_bullet_list(items),
             Block::OrderedList { marker, items } => self.layout_ordered_list(*marker, items),
@@ -335,7 +303,7 @@ impl<'a> Engine<'a> {
     /// The uniform font size of a block's text lines, when the block is flowing
     /// text (a heading or a paragraph). Other blocks return `None`.
     fn text_size(&self, block: &Block) -> Option<f32> {
-        match block {
+        match block.inner() {
             Block::Heading { level, .. } => Some(self.theme.font_size.heading(*level)),
             Block::Paragraph(_) => Some(self.theme.font_size.body),
             _ => None,
@@ -361,53 +329,12 @@ impl<'a> Engine<'a> {
         })
     }
 
-    /// Lay out the contents of a box, inserting the usual inter-block gaps.
-    /// Padding and gaps are measured against the visible edges of text blocks
-    /// (cap top / descender bottom) rather than their line boxes: a box's
-    /// background makes the leading below a line visible, so a heading would
-    /// otherwise hug the top edge and push its content away. Unlike
-    /// [`layout_section`](Self::layout_section) this applies no keep-together
-    /// logic. Walks the same gap arithmetic as
-    /// [`measure_box_blocks`](Self::measure_box_blocks), so the two agree on
-    /// where content lands. Returns the last block laid out, whose trailing
-    /// leading the caller trims off the box bottom.
-    fn layout_box_blocks<'b>(&mut self, blocks: &'b [Block]) -> Option<&'b Block> {
-        let mut prev: Option<&Block> = None;
-        for block in blocks {
-            // A page break inside a callout has no meaning.
-            if matches!(block, Block::PageBreak) {
-                continue;
-            }
-            match prev {
-                None => self.y -= self.leading_above(block),
-                Some(prev) => {
-                    self.y += self.gap_before(Some(kind_of(prev)), kind_of(block))
-                        - self.leading_below(prev)
-                        - self.leading_above(block);
-                }
-            }
-            self.layout_block(block);
-            prev = Some(block);
-        }
-        prev
-    }
-
-    /// Lay out a boxed callout: a filled background with padding and margin,
-    /// wrapping its child blocks. A box that fits on one page is kept
-    /// together; a taller one flows across pages, its background drawn as one
-    /// segment per page.
+    /// Draw a callout segment on each page used by its children. The flow
+    /// planner already reserved space for the first child and the padding.
     fn layout_box(&mut self, style: &BoxStyle, content: &[Block]) {
         let box_left = self.left + style.margin_x;
         let box_right = self.right - style.margin_x;
         let box_width = box_right - box_left;
-        let inner_width = box_inner_width(style, self.width());
-
-        let inner_height = self.measure_box_blocks(content, inner_width);
-        let box_height = inner_height + 2.0 * style.padding_y;
-
-        // Break before the box if it (plus its vertical margin) would not fit.
-        self.ensure(box_height + 2.0 * style.margin_y);
-
         self.y += style.margin_y;
         let box_top = self.y;
         let start_page = self.pages.len() - 1;
@@ -421,26 +348,22 @@ impl<'a> Engine<'a> {
         let (saved_left, saved_right) = (self.left, self.right);
         self.left = box_left + style.padding_x;
         self.right = box_right - style.padding_x;
+        let (content_top, content_bottom) = (self.top, self.bottom);
+        self.top += style.padding_y;
+        self.bottom -= style.padding_y + style.margin_y;
         self.y = box_top + style.padding_y;
         self.structure.open(StructTag::Div);
-        let last = self.layout_box_blocks(content);
+        let last = self.layout_flow(content, true);
         self.structure.close();
         self.left = saved_left;
         self.right = saved_right;
 
         let end_page = self.pages.len() - 1;
-        let bottom = if end_page == start_page {
-            // Kept on one page: the measured height, which the layout walk
-            // mirrors, keeps the background and pen exactly in sync.
-            box_top + box_height
-        } else {
-            // The pen sits at the last line box's bottom; the padding measures
-            // to the visible text, like `measure_box_blocks`.
-            self.y - last.map_or(0.0, |block| self.leading_below(block)) + style.padding_y
-        };
-
-        let page = &self.theme.page;
-        let (content_top, content_bottom) = (page.content_top(), page.content_bottom());
+        self.top = content_top;
+        self.bottom = content_bottom;
+        let bottom = (self.y - last.map_or(0.0, |block| self.leading_below(block))
+            + style.padding_y)
+            .min(content_bottom);
         let segments = self.pages[start_page..=end_page].iter_mut();
         for (index, segment) in (start_page..).zip(segments) {
             let top = if index == start_page {
@@ -464,57 +387,13 @@ impl<'a> Engine<'a> {
                     x: box_left,
                     y: top,
                     w: box_width,
-                    h: segment_bottom - top,
+                    h: (segment_bottom - top).max(0.0),
                     fill: style.background,
                 },
             );
         }
 
         self.y = bottom + style.margin_y;
-    }
-
-    /// Lay out a section (a heading plus its following blocks). A section below
-    /// the keep-together threshold starts on a fresh page rather than breaking;
-    /// a taller one flows, but the heading plus the start of its first block
-    /// must fit or we break first (orphan control).
-    ///
-    /// Returns the kind of the section's last block, for the caller's spacing.
-    fn layout_section(&mut self, section: &[Block], prev: Option<Kind>) -> Kind {
-        let Block::Heading { level, .. } = &section[0] else {
-            unreachable!("a section starts with its heading");
-        };
-        let lead_gap = self.gap_before(prev, Kind::Heading(*level));
-        let page_height = self.theme.page.content_bottom() - self.theme.page.content_top();
-        let section_height = self.measure_blocks(section, self.width());
-        let keep_together =
-            section_height <= self.theme.spacing.keep_together_max_fraction * page_height;
-
-        let need = if keep_together {
-            lead_gap + section_height
-        } else {
-            let heading_height = self.measure_block(&section[0], self.width());
-            let follow = section.get(1).map_or(0.0, |next| {
-                self.gap_before(Some(Kind::Heading(*level)), kind_of(next))
-                    + self.min_start_height(next, self.width())
-            });
-            lead_gap + heading_height + follow
-        };
-
-        if self.needs_break(need) {
-            self.new_page();
-        } else {
-            self.y += lead_gap;
-        }
-
-        let mut prev = None;
-        for (index, block) in section.iter().enumerate() {
-            if index > 0 {
-                self.y += self.gap_before(prev, kind_of(block));
-            }
-            self.layout_top_level_block(block);
-            prev = Some(kind_of(block));
-        }
-        prev.expect("a section is never empty")
     }
 
     // --- Measurement (dry-run height, no drawing) ------------------------
@@ -537,24 +416,17 @@ impl<'a> Engine<'a> {
 
     /// The height the contents of a box occupy: like
     /// [`measure_blocks`](Self::measure_blocks) but with the visible-edge gap
-    /// accounting of [`layout_box_blocks`](Self::layout_box_blocks), and with
+    /// accounting of [`layout_flow`](Self::layout_flow), and with
     /// the dead leading above the first and below the last text block trimmed
     /// so the box's padding measures to the visible text.
     fn measure_box_blocks(&self, blocks: &[Block], width: f32) -> f32 {
         let mut height = 0.0;
         let mut prev: Option<&Block> = None;
         for block in blocks {
-            if matches!(block, Block::PageBreak) {
+            if matches!(block.inner(), Block::PageBreak) {
                 continue;
             }
-            match prev {
-                None => height -= self.leading_above(block),
-                Some(prev) => {
-                    height += self.gap_before(Some(kind_of(prev)), kind_of(block))
-                        - self.leading_below(prev)
-                        - self.leading_above(block);
-                }
-            }
+            height += self.flow_gap(prev, block, true);
             height += self.measure_block(block, width);
             prev = Some(block);
         }
@@ -564,42 +436,10 @@ impl<'a> Engine<'a> {
         height.max(0.0)
     }
 
-    /// The smallest height a block claims at the bottom of a page before its
-    /// own page-breaking logic can continue it on the next one: one line for
-    /// a heading, the lines a paragraph keeps together at its start, the first item for lists, the header plus first row (or
-    /// row fragment) for tables, and the whole box for boxes (which are kept
-    /// together when they fit). Used for orphan control under headings.
-    fn min_start_height(&self, block: &Block, width: f32) -> f32 {
-        let line = |size: f32| size * self.theme.spacing.line_height;
-        match block {
-            Block::Heading { level, .. } => line(self.theme.font_size.heading(*level)),
-            Block::Paragraph(inlines) => {
-                let size = self.theme.font_size.body;
-                let lines = self.paragraph_lines(inlines, size, false, false, width);
-                kept_lines(0, lines) as f32 * line(size)
-            }
-            Block::Table(table) => self.table_start_height(table, width),
-            Block::TaskList(items) => items
-                .first()
-                .map_or(0.0, |item| self.task_item_height(item, width)),
-            Block::BulletList(items) => items.first().map_or(0.0, |item| {
-                self.marker_item_height(item, self.theme.list.bullet_indent, width)
-            }),
-            Block::OrderedList { marker, items } => {
-                let indent = self.ordered_list_indent(*marker, items.len());
-                items
-                    .first()
-                    .map_or(0.0, |item| self.marker_item_height(item, indent, width))
-            }
-            Block::Box { .. } => self.measure_block(block, width),
-            Block::PageBreak => 0.0,
-            Block::Spacer(height) => *height,
-        }
-    }
-
     /// The height a single block would occupy at the given content width.
     fn measure_block(&self, block: &Block, width: f32) -> f32 {
-        match block {
+        match block.inner() {
+            Block::Paginated { .. } => unreachable!("unwrapped above"),
             Block::Heading { level, content, .. } => {
                 // Layout skips headings with no visible text.
                 if plain_text(content).trim().is_empty() {

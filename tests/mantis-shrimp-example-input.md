@@ -135,6 +135,7 @@ lifetime.
 
 ### Selected measurements
 
+{ keep-with-next = true }
 Representative figures for the smashers' strike and for vision:
 
 |  | attribute | value | unit | notes |

@@ -160,15 +160,26 @@ impl Engine<'_> {
         bold: bool,
         italic: bool,
         color: rgb::Color,
-    ) {
+    ) -> (usize, f32) {
         let words = self.tokenize(inlines, bold, italic, size);
         let lines = self.wrap(words, self.width(), size);
         let line_h = size * self.theme.spacing.line_height;
         let content_left = self.left;
+        self.ensure(kept_lines(0, lines.len()) as f32 * line_h);
+        let start = (self.pages.len() - 1, self.y);
+        self.draw_lines(&lines, content_left, size, color);
+        start
+    }
+
+    /// The caller has reserved the first lines, including any marker or
+    /// checkbox. Only subsequent lines may start another page.
+    pub(super) fn draw_lines(&mut self, lines: &[Vec<Word>], x: f32, size: f32, color: rgb::Color) {
+        let line_h = size * self.theme.spacing.line_height;
         for (index, line) in lines.iter().enumerate() {
-            self.ensure(kept_lines(index, lines.len()) as f32 * line_h);
-            let top = self.y;
-            self.draw_line(line, content_left, top, size, color);
+            if index > 0 {
+                self.ensure(kept_lines(index, lines.len()) as f32 * line_h);
+            }
+            self.draw_line(line, x, self.y, size, color);
             self.y += line_h;
         }
     }

@@ -6,7 +6,7 @@ use krilla::{color::rgb, tagging::ListNumbering};
 
 use crate::{
     fonts::Style,
-    layout::{Element, Engine, StructTag, Tagging},
+    layout::{Element, Engine, StructTag, Tagging, kept_lines},
     model::{Inline, ListMarker, TaskItem},
 };
 
@@ -64,9 +64,7 @@ impl Engine<'_> {
         let lines = self.wrap(words, text_width, size);
         let content_h = lines.len() as f32 * line_h;
 
-        // Keep the item together when it fits a page; a taller item flows
-        // line by line below.
-        self.ensure(content_h.max(box_size));
+        self.ensure((kept_lines(0, lines.len()) as f32 * line_h).max(box_size));
         let top = self.y;
 
         // Center the box on the first line's visible text - the cap-height
@@ -78,11 +76,7 @@ impl Engine<'_> {
         self.draw_checkbox(content_left, box_y, box_size, item.checked);
 
         self.current_tag = body_tag;
-        for line in &lines {
-            self.ensure(line_h);
-            self.draw_line(line, text_x, self.y, size, text_color);
-            self.y += line_h;
-        }
+        self.draw_lines(&lines, text_x, size, text_color);
         // A short item is still at least as tall as its checkbox; a single
         // line never breaks, so `top` is on the current page here.
         if content_h < box_size {
@@ -214,9 +208,7 @@ impl Engine<'_> {
             }
             let words = self.tokenize(item, false, false, size);
             let lines = self.wrap(words, text_width, size);
-            // Keep the item together when it fits a page; a taller item flows
-            // line by line below.
-            self.ensure((lines.len() as f32 * line_h).max(line_h));
+            self.ensure(kept_lines(0, lines.len()) as f32 * line_h);
             let top = self.y;
 
             self.structure.open(StructTag::ListItem);
@@ -244,11 +236,7 @@ impl Engine<'_> {
             // The wrapped item text: the body.
             let body_id = self.structure.leaf(StructTag::Body);
             self.current_tag = Tagging::Content(body_id);
-            for line in &lines {
-                self.ensure(line_h);
-                self.draw_line(line, text_x, self.y, size, text_color);
-                self.y += line_h;
-            }
+            self.draw_lines(&lines, text_x, size, text_color);
 
             self.structure.close();
         }

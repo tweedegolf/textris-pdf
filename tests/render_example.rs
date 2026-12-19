@@ -590,7 +590,8 @@ fn sample() -> Textris {
 
     // Section 9: measurements, a second data table, this one keyed on figures.
     doc.h3_numbered("Selected measurements");
-    doc.paragraph("Representative figures for the smashers' strike and for vision:");
+    doc.paragraph("Representative figures for the smashers' strike and for vision:")
+        .keep_with_next();
     doc.table_with(|t| {
         t.headers(["", "attribute", "value", "unit", "notes"]);
         for (i, m) in measurements.iter().enumerate() {

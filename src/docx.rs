@@ -173,6 +173,7 @@ impl BlockSink for TableCell {
 fn append_block<S: BlockSink>(sink: S, block: &Block, theme: &Theme) -> S {
     let palette = &theme.palette;
     match block {
+        Block::Paginated { block, .. } => append_block(sink, block, theme),
         Block::Heading { level, content, .. } => {
             sink.push_paragraph(heading_paragraph(content, *level, theme))
         }

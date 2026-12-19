@@ -133,6 +133,7 @@ fn render_blocks(blocks: &[Block]) -> String {
 /// Render one block, or `None` for a block that has no Markdown representation.
 fn render_block(block: &Block) -> Option<String> {
     let markdown = match block {
+        Block::Paginated { block, .. } => return render_block(block),
         Block::Heading { level, content, .. } => {
             let hashes = "#".repeat((*level).clamp(1, 6) as usize);
             format!("{hashes} {}", heading_text(content))

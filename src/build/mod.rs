@@ -249,7 +249,7 @@ impl Textris {
     ///
     /// Panics when the last block added is not a heading.
     pub fn anchor(&mut self, label: impl Into<String>) -> &mut Self {
-        match self.doc.blocks.last_mut() {
+        match self.doc.blocks.last_mut().map(Block::inner_mut) {
             Some(Block::Heading { label: slot, .. }) => *slot = Some(label.into()),
             _ => panic!("anchor() must directly follow a heading"),
         }
@@ -290,6 +290,42 @@ impl Textris {
     /// Shorthand for [`paragraph`](Self::paragraph).
     pub fn p(&mut self, text: impl IntoText) -> &mut Self {
         self.paragraph(text)
+    }
+
+    /// Keep the last block with the start of the next one in PDF output.
+    /// Chain this across blocks to keep a group together. An explicit page
+    /// break ends the group. Oversized groups can still split.
+    ///
+    /// ```
+    /// # use textris_pdf::build::Textris;
+    /// let mut doc = Textris::new();
+    /// doc.paragraph("Measurements").keep_with_next();
+    /// doc.bullet_list(["Length", "Width"]).keep_together();
+    /// ```
+    ///
+    /// # Panics
+    /// Panics if there is no preceding block.
+    pub fn keep_with_next(&mut self) -> &mut Self {
+        self.paginate_last(true, false)
+    }
+
+    /// Move the last block to a fresh page in PDF output if necessary to
+    /// keep it whole. Blocks taller than a page can still split.
+    ///
+    /// # Panics
+    /// Panics if there is no preceding block.
+    pub fn keep_together(&mut self) -> &mut Self {
+        self.paginate_last(false, true)
+    }
+
+    fn paginate_last(&mut self, next: bool, together: bool) -> &mut Self {
+        let block = self
+            .doc
+            .blocks
+            .pop()
+            .expect("pagination requires a preceding block");
+        self.doc.blocks.push(block.with_pagination(next, together));
+        self
     }
 
     /// Force a page break: the following content starts on a fresh page. A

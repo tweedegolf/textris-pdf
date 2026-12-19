@@ -103,6 +103,10 @@
 //! - `striped`, `row-height`, `font-size` and `flush-first` override the
 //!   corresponding [`TableStyle`] fields.
 //!
+//! PDF pagination attributes on any content block: `{ keep-with-next = true }`
+//! keeps the block with the start of the next one and `{ keep-together = true }`
+//! keeps it on one page when possible. Both can share an attribute line.
+//!
 //! Heading attributes: `{ numbered = false }` (or `true`) overrides
 //! [`ParseOptions::numbered_heading_levels`]; `{ label = "vision" }` sets the
 //! anchor that `[#vision]` resolves against.
@@ -703,11 +707,23 @@ impl Parser<'_> {
                 None
             };
 
+            let mut attrs = attrs;
+            let mut keep_with_next = false;
+            let mut keep_together = false;
+            if classify(lines[i].text) != Kind::Directive
+                && let Some(a) = &mut attrs
+            {
+                keep_with_next = a.bool("keep-with-next")?.unwrap_or(false);
+                keep_together = a.bool("keep-together")?.unwrap_or(false);
+                if a.entries.is_empty() {
+                    attrs = None;
+                }
+            }
             let (block, next) = self.block(lines, i, attrs)?;
             // A paragraph that held only comments (or an interpolated value
             // that came out empty) is nothing, not an empty block.
             if !matches!(&block, Block::Paragraph(runs) if runs.is_empty()) {
-                out.push((block, start));
+                out.push((block.with_pagination(keep_with_next, keep_together), start));
             }
             i = next;
             if let Some(line) = lines.get(i)

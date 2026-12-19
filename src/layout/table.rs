@@ -245,40 +245,56 @@ impl Engine<'_> {
         }
     }
 
-    /// The height the start of a table needs before its row-level page
-    /// breaking takes over: the header row (when shown) plus the first body
-    /// row, or that row's smallest fragment when the row will split across
-    /// pages anyway. Used for orphan control, here and in
-    /// [`min_start_height`](Self::min_start_height).
-    pub(super) fn table_start_height(&self, table: &Table, width: f32) -> f32 {
+    /// Keep a normal first row whole. When a heading or callout would
+    /// leave too little room even on a fresh page, reserve one fragment.
+    pub(super) fn table_start_height(&self, table: &Table, width: f32, capacity: f32) -> f32 {
         let columns = table.columns();
         if columns == 0 {
             return 0.0;
         }
         let widths = self.column_widths(table, columns, width);
         let style = &table.style;
-        let header_height = table.has_header().then(|| {
+        let header = if table.has_header() {
             self.row_height(
                 &table.headers,
                 &widths,
                 columns,
                 &self.header_row_style(style),
             )
-        });
-        let first_row = table.rows.first().map_or(0.0, |row| {
-            self.row_height(row, &widths, columns, &self.body_row_style(style, None))
-        });
-        let page_capacity = self.theme.page.content_bottom()
-            - self.theme.page.content_top()
-            - header_height.unwrap_or(0.0);
-        let min_fragment = self.table_font_size(style) * self.theme.spacing.line_height
-            + 2.0 * self.theme.table.inset_y;
-        let first_keep = if first_row > page_capacity + FIT_EPSILON {
-            min_fragment
         } else {
-            first_row
+            0.0
         };
-        header_height.unwrap_or(0.0) + first_keep
+        self.table_start(table, &widths, header, capacity)
+    }
+
+    fn table_start(&self, table: &Table, widths: &[f32], header: f32, capacity: f32) -> f32 {
+        let fragment = self.min_row_fragment(&table.style);
+        if header > capacity + FIT_EPSILON {
+            return fragment;
+        }
+        let Some(row) = table.rows.first() else {
+            return header;
+        };
+        let first = self.row_height(
+            row,
+            widths,
+            widths.len(),
+            &self.body_row_style(&table.style, None),
+        );
+        if header + first <= capacity + FIT_EPSILON {
+            header + first
+        } else if header > 0.0 && header + fragment > capacity + FIT_EPSILON {
+            // The header can only fit by itself. Do not promise room for
+            // data here or repeat it when there is no room for a fragment.
+            header
+        } else {
+            header + fragment
+        }
+    }
+
+    fn min_row_fragment(&self, style: &TableStyle) -> f32 {
+        self.table_font_size(style) * self.theme.spacing.line_height
+            + 2.0 * self.theme.table.inset_y
     }
 
     /// The height the whole table would occupy at the given content width.
@@ -301,7 +317,7 @@ impl Engine<'_> {
         height
     }
 
-    pub(super) fn layout_table(&mut self, table: &Table) {
+    pub(super) fn layout_table(&mut self, table: &Table, attached: bool) {
         let columns = table.columns();
         if columns == 0 {
             return;
@@ -315,14 +331,21 @@ impl Engine<'_> {
         // Reused every time the header row repeats after a page break. A
         // header taller than the page can neither fit anywhere nor repeat:
         // it splits across pages like an over-tall body row.
-        let page_height = self.theme.page.content_bottom() - self.theme.page.content_top();
+        let page_height = self.bottom - self.top;
+        let min_fragment = self.min_row_fragment(style);
+        let start_capacity = if attached {
+            self.bottom - self.y
+        } else {
+            page_height
+        };
         let header_height = table
             .has_header()
             .then(|| self.row_height(&table.headers, &widths, columns, &header_style));
-        let header_splits = header_height.is_some_and(|height| height > page_height + FIT_EPSILON);
+        let header_splits =
+            header_height.is_some_and(|height| height > start_capacity + FIT_EPSILON);
         let repeat_header_tags = vec![Tagging::Artifact; columns];
         let repeat_header = header_height
-            .filter(|_| !header_splits)
+            .filter(|height| !header_splits && height + min_fragment <= page_height + FIT_EPSILON)
             .map(|height| HeaderRepeat {
                 cells: &table.headers,
                 style: &header_style,
@@ -333,10 +356,9 @@ impl Engine<'_> {
         // A row taller than this cannot fit any page (a fresh page still
         // carries the repeated header) and is split across pages instead of
         // broken to the next one.
-        let page_capacity = page_height - header_height.filter(|_| !header_splits).unwrap_or(0.0);
-        // The smallest useful fragment of a split row: one line plus insets.
-        let min_fragment = self.table_font_size(style) * self.theme.spacing.line_height
-            + 2.0 * self.theme.table.inset_y;
+        let page_capacity = page_height - repeat_header.as_ref().map_or(0.0, |h| h.height);
+        let need = self.table_start(table, &widths, header_height.unwrap_or(0.0), start_capacity);
+        self.ensure(need);
 
         self.structure.open(StructTag::Table);
 
@@ -344,10 +366,6 @@ impl Engine<'_> {
         // cells scoped to their column. When it repeats after a page break it
         // is redrawn as an artifact so assistive tech reads it only once.
         if let Some(header_height) = header_height {
-            // Orphan control: keep the header together with the first body row
-            // (or its first fragment) so a table starting at the bottom of a
-            // page breaks *before* its header instead of stranding it.
-            self.ensure(self.table_start_height(table, self.width()));
             let tags = self.push_row_structure(Some(TableHeaderScope::Column), columns);
             if header_splits {
                 self.emit_split_row(
@@ -384,7 +402,12 @@ impl Engine<'_> {
             // taller one splits across pages, so it only needs room for its
             // first fragment here.
             let height = self.row_height(row, &widths, columns, &row_style);
-            let splits = height > page_capacity + FIT_EPSILON;
+            let splits = height > page_capacity + FIT_EPSILON
+                || (index == 0
+                    && attached
+                    && !header_splits
+                    && !self.needs_break(min_fragment)
+                    && self.needs_break(height));
             if self.needs_break(if splits { min_fragment } else { height }) {
                 self.new_page();
                 if let Some(header) = &repeat_header {
@@ -662,7 +685,7 @@ impl Engine<'_> {
             // The content this fragment can hold. At least one line, so a
             // caller starting the row too low overflows a little instead of
             // never making progress.
-            let avail = (self.theme.page.content_bottom() - self.y - 2.0 * inset_y).max(line_h);
+            let avail = (self.bottom - self.y - 2.0 * inset_y).max(line_h);
             let take = (((avail + FIT_EPSILON) / line_h) as usize).min(total_lines - cursor);
             // Beyond its lines, a fragment grows toward any outstanding
             // minimum content (a spacer cell, the style's row minimum),
